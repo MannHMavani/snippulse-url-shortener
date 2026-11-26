@@ -28,6 +28,9 @@ from core.redis import cache_get_json, cache_set_json
 from core.response import APIBadRequest
 
 MAX_URL_LENGTH = 2048
+BLOCKED_DOMAINS_CACHE_KEY = "blocked_domains:all"
+_BLOCKED_DOMAINS_TTL_SECONDS = 300
+_DNS_CACHE_TTL_SECONDS = 300
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
 _STATIC_MALICIOUS_DOMAINS = frozenset(
@@ -179,14 +182,46 @@ async def inspect_url_reputation(
                 details=f"Host matches static known-malicious test domain: {dom}",
             )
 
-    # 2. Database custom blocklist check
+    # 2. Database custom blocklist check (Redis-cached in non-test environments)
     if db is not None and candidates:
-        stmt = (
-            select(BlockedDomain.domain)
-            .where(BlockedDomain.domain.in_(candidates))
-            .limit(1)
-        )
-        matched_db_domain = (await db.execute(stmt)).scalar_one_or_none()
+        matched_db_domain: str | None = None
+        cached_domains: list[str] | None = None
+        use_cache = redis_client is not None and settings.ENVIRONMENT != "test"
+        if use_cache:
+            cached_payload = await cache_get_json(redis_client, BLOCKED_DOMAINS_CACHE_KEY)
+            if isinstance(cached_payload, dict) and isinstance(cached_payload.get("domains"), list):
+                cached_domains = cached_payload["domains"]
+
+        if cached_domains is not None:
+            blocked_set = set(cached_domains)
+            for dom in candidates:
+                if dom in blocked_set:
+                    matched_db_domain = dom
+                    break
+        else:
+            if use_cache:
+                all_domains = list(
+                    (await db.execute(select(BlockedDomain.domain))).scalars().all()
+                )
+                await cache_set_json(
+                    redis_client,
+                    BLOCKED_DOMAINS_CACHE_KEY,
+                    {"domains": all_domains},
+                    _BLOCKED_DOMAINS_TTL_SECONDS,
+                )
+                blocked_set = set(all_domains)
+                for dom in candidates:
+                    if dom in blocked_set:
+                        matched_db_domain = dom
+                        break
+            else:
+                stmt = (
+                    select(BlockedDomain.domain)
+                    .where(BlockedDomain.domain.in_(candidates))
+                    .limit(1)
+                )
+                matched_db_domain = (await db.execute(stmt)).scalar_one_or_none()
+
         if matched_db_domain is not None:
             return UrlReputationResult(
                 safe=False,
@@ -346,10 +381,21 @@ async def validate_and_normalize_url(
     ip_literal = _validate_host_syntax_and_ip(host)
 
     if ip_literal is None:
-        dns_fn = resolver or default_resolve_host_ips
-        resolved_ips = await dns_fn(host)
-        if not resolved_ips:
-            raise APIBadRequest(MESSAGE_ERROR_URL_UNSAFE_HOST, error_code="UNRESOLVABLE_HOST")
+        dns_key = f"dns:safe:{host}"
+        use_dns_cache = (
+            resolver is None and redis_client is not None and settings.ENVIRONMENT != "test"
+        )
+        resolved_ips: list[str] | None = None
+        if use_dns_cache:
+            cached_dns = await cache_get_json(redis_client, dns_key)
+            if isinstance(cached_dns, dict) and isinstance(cached_dns.get("ips"), list):
+                resolved_ips = [str(ip) for ip in cached_dns["ips"] if isinstance(ip, str)]
+
+        if resolved_ips is None:
+            dns_fn = resolver or default_resolve_host_ips
+            resolved_ips = await dns_fn(host)
+            if not resolved_ips:
+                raise APIBadRequest(MESSAGE_ERROR_URL_UNSAFE_HOST, error_code="UNRESOLVABLE_HOST")
 
         for ip_str in resolved_ips:
             try:
@@ -361,6 +407,14 @@ async def validate_and_normalize_url(
                 ) from exc
             if not _is_public_ip(resolved_ip):
                 raise APIBadRequest(MESSAGE_ERROR_URL_UNSAFE_HOST, error_code="UNSAFE_HOST")
+
+        if use_dns_cache:
+            await cache_set_json(
+                redis_client,
+                dns_key,
+                {"ips": resolved_ips},
+                _DNS_CACHE_TTL_SECONDS,
+            )
 
     # Validate port range if explicitly specified
     try:

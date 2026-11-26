@@ -106,9 +106,10 @@ async def claim_links(
     payload: ClaimLinksRequest,
     current_user: User = Depends(require_user_or_api_key("links:write")),
     db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
 ) -> APIResponse:
     """Claim anonymous short links into the authenticated account using claim tokens."""
-    return await claim_anonymous_links(db, current_user.id, payload)
+    return await claim_anonymous_links(db, current_user.id, payload, redis_client=redis_client)
 
 
 @router.post(

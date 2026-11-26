@@ -85,7 +85,8 @@ def init_db_pool(database_url: str | None = None) -> async_sessionmaker[AsyncSes
             {
                 "pool_size": 10,
                 "max_overflow": 20,
-                "pool_recycle": 1800,
+                "pool_recycle": 240,
+                "pool_use_lifo": True,
             }
         )
     if connect_args:

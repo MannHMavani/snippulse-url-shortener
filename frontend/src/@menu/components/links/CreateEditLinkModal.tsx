@@ -48,7 +48,7 @@ export default function CreateEditLinkModal({
 }: CreateEditLinkModalProps) {
   const { showToast } = useToast()
   const { createMutation, updateMutation } = useLinkMutations()
-  const { data: customDomains } = useCustomDomainsList(true)
+  const { data: customDomains } = useCustomDomainsList(true, { enabled: open && !editingLink })
 
   const [domainId, setDomainId] = useState<number | ''>('')
   const [originalUrl, setOriginalUrl] = useState('')

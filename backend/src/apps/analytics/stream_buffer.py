@@ -21,6 +21,8 @@ CLICKS_GROUP_NAME = "click_workers"
 CLICKS_CONSUMER_NAME = "worker-1"
 LIVE_CHANNEL_PREFIX = "analytics:live:user:"
 
+_consumer_group_ensured = False
+
 
 def live_channel_for_user(user_id: int) -> str:
     """Return Redis Pub/Sub channel scoped strictly to a link owner's user ID."""
@@ -131,6 +133,9 @@ async def enqueue_click_event(
 
 
 async def _ensure_consumer_group(redis_client: Any) -> None:
+    global _consumer_group_ensured
+    if _consumer_group_ensured:
+        return
     try:
         await redis_client.xgroup_create(
             CLICKS_STREAM_KEY,
@@ -141,6 +146,7 @@ async def _ensure_consumer_group(redis_client: Any) -> None:
     except ResponseError as exc:
         if "BUSYGROUP" not in str(exc):
             raise
+    _consumer_group_ensured = True
 
 
 async def flush_click_batch(
@@ -149,16 +155,30 @@ async def flush_click_batch(
     batch_size: int = 100,
 ) -> int:
     """Drain up to batch_size buffered click events from Redis Stream into PostgreSQL."""
+    global _consumer_group_ensured
     if redis_client is None or not hasattr(redis_client, "xreadgroup"):
         return 0
 
     await _ensure_consumer_group(redis_client)
-    entries = await redis_client.xreadgroup(
-        CLICKS_GROUP_NAME,
-        CLICKS_CONSUMER_NAME,
-        {CLICKS_STREAM_KEY: ">"},
-        count=batch_size,
-    )
+    try:
+        entries = await redis_client.xreadgroup(
+            CLICKS_GROUP_NAME,
+            CLICKS_CONSUMER_NAME,
+            {CLICKS_STREAM_KEY: ">"},
+            count=batch_size,
+        )
+    except ResponseError as exc:
+        if "NOGROUP" in str(exc):
+            _consumer_group_ensured = False
+            await _ensure_consumer_group(redis_client)
+            entries = await redis_client.xreadgroup(
+                CLICKS_GROUP_NAME,
+                CLICKS_CONSUMER_NAME,
+                {CLICKS_STREAM_KEY: ">"},
+                count=batch_size,
+            )
+        else:
+            raise
     if not entries:
         return 0
 
@@ -186,7 +206,7 @@ async def flush_click_batch(
     if events:
         # Finding 2: re-raise on DB failure so message_ids remain in PEL (pending entry list)
         # and are automatically retried on the next flush cycle. xack is only called on success.
-        await record_clicks_batch(session_factory, events)
+        await record_clicks_batch(session_factory, events, redis_client=redis_client)
 
     if message_ids:
         await redis_client.xack(CLICKS_STREAM_KEY, CLICKS_GROUP_NAME, *message_ids)

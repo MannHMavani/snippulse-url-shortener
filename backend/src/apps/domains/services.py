@@ -213,11 +213,11 @@ async def list_custom_domains(
         select(CustomDomain, func.count(ShortUrl.id).label("links_count"))
         .outerjoin(
             ShortUrl,
-            (ShortUrl.domain_id == CustomDomain.id) & (ShortUrl.deleted.is_not(True)),
+            (ShortUrl.domain_id == CustomDomain.id) & (ShortUrl.deleted.is_(False)),
         )
         .where(
             CustomDomain.user_id == current_user.id,
-            CustomDomain.deleted.is_not(True),
+            CustomDomain.deleted.is_(False),
         )
         .group_by(CustomDomain.id)
         .order_by(CustomDomain.created_at.desc())

@@ -12,10 +12,15 @@ import type {
   UpdateCustomDomainPayload
 } from '@menu/components/domains/types/domainTypes'
 
-export function useCustomDomainsList(verifiedOnly = false) {
+export function useCustomDomainsList(
+  verifiedOnly = false,
+  options?: { enabled?: boolean }
+) {
   return useQuery({
     queryKey: ['custom-domains', { verifiedOnly }],
-    queryFn: () => listCustomDomainsAction(verifiedOnly)
+    queryFn: () => listCustomDomainsAction(verifiedOnly),
+    enabled: options?.enabled ?? true,
+    staleTime: 60_000
   })
 }
 

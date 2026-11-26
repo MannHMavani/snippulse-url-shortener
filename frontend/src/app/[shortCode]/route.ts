@@ -62,7 +62,7 @@ export async function GET(
       headers: forwardHeaders,
       redirect: 'manual',
       cache: 'no-store',
-      signal: AbortSignal.timeout(3000)
+      signal: AbortSignal.timeout(8000)
     })
 
     if (backendRes.status === 302) {

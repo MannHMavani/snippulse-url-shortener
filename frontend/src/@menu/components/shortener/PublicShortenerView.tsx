@@ -60,7 +60,7 @@ const COMPOSER_TABS: Array<{ id: ComposerTab; label: string; icon: string }> = [
 export default function PublicShortenerView() {
   const { isAuthenticated } = useAuth()
   const { showToast } = useToast()
-  const { data: customDomains } = useCustomDomainsList(true)
+  const { data: customDomains } = useCustomDomainsList(true, { enabled: isAuthenticated })
 
   const inlineQrRef = useRef<HTMLCanvasElement | null>(null)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)

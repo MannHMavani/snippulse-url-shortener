@@ -13,6 +13,7 @@ import {
   registerUserAction
 } from '@/api-actions/authActions'
 import type { AuthCredentialsPayload, UserProfile } from '@/types/authTypes'
+import { getCsrfToken } from '@/utils/tokenactions'
 
 interface AuthContextValue {
   user: UserProfile | null
@@ -55,7 +56,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
-    void fetchCsrfAction().catch(() => null)
+    if (!getCsrfToken()) {
+      void fetchCsrfAction().catch(() => null)
+    }
     void refreshProfile()
   }, [refreshProfile])
 

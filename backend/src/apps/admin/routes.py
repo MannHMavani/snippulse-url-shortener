@@ -161,9 +161,10 @@ async def add_blocked_domain_endpoint(
 async def remove_blocked_domain_endpoint(
     domain_id: int,
     db: AsyncSession = Depends(get_async_db),
+    redis_client: Any = Depends(get_redis),
 ) -> APIResponse:
     """Remove a domain pattern from the blocklist."""
-    await remove_blocked_domain(db=db, domain_id=domain_id)
+    await remove_blocked_domain(db=db, domain_id=domain_id, redis_client=redis_client)
     return APIResponse(
         message=MESSAGE_SUCCESS_DOMAIN_UNBLOCKED,
         data={"unblocked": True},

@@ -18,6 +18,20 @@ class UrlClick(Base):
     __table_args__ = (
         Index("ix_url_clicks_link_clicked_at", "short_url_id", "clicked_at"),
         Index("ix_url_clicks_link_ip_hash", "short_url_id", "ip_hash"),
+        Index("ix_url_clicks_clicked_at_id", "clicked_at", "id"),
+        Index(
+            "ix_url_clicks_analytics_cover",
+            "short_url_id",
+            "clicked_at",
+            postgresql_include=[
+                "ip_hash",
+                "referrer_domain",
+                "browser",
+                "os",
+                "device_type",
+                "country",
+            ],
+        ),
         {"extend_existing": True},
     )
 

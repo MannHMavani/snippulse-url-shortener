@@ -32,7 +32,7 @@ export default function Providers({
         defaultOptions: {
           queries: {
             retry: 1,
-            staleTime: 15_000,
+            staleTime: 30_000,
             refetchOnWindowFocus: false
           }
         }

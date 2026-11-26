@@ -93,9 +93,10 @@ async def refresh(
 async def logout(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
 ) -> APIResponse:
     """Invalidate all active user sessions and clear cookies."""
-    return await logout_user(db, current_user)
+    return await logout_user(db, current_user, redis_client=redis_client)
 
 
 @router.get("/me", include_in_schema=settings.openapi_enabled)
@@ -113,9 +114,10 @@ async def change_password(
     payload: ChangePasswordRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
 ) -> APIResponse:
     """Change password and revoke prior sessions."""
-    return await change_user_password(db, current_user, payload)
+    return await change_user_password(db, current_user, payload, redis_client=redis_client)
 
 
 @router.post(
@@ -139,9 +141,10 @@ async def forgot_password(
 async def reset_password(
     payload: ResetPasswordRequest,
     db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
 ) -> APIResponse:
     """Complete password reset using single-use token."""
-    return await complete_password_reset(db, payload)
+    return await complete_password_reset(db, payload, redis_client=redis_client)
 
 
 @router.get("/api-keys", include_in_schema=settings.openapi_enabled)

@@ -1,7 +1,8 @@
 """FastAPI authentication, CSRF, and scoped API key dependencies."""
 
 from collections.abc import Callable
-from datetime import timedelta
+from datetime import datetime, timedelta
+from typing import Any
 
 from fastapi import Depends, Request
 from sqlalchemy import select
@@ -25,10 +26,53 @@ from core.helpers.jwt import decode_token
 from core.helpers.security import sha256_hex, verify_csrf_tokens
 from core.logging_config import Log
 from core.models import ApiKey, User
+from core.redis import cache_get_json, cache_set_json, get_redis
 from core.response import APIForbidden, APIUnauthorized
 
+_USER_AUTH_CACHE_TTL_SECONDS = 60
 
-async def _load_user_from_token(token: str, db: AsyncSession) -> User:
+
+def user_auth_cache_key(user_id: int) -> str:
+    """Return Redis cache key for lightweight user auth validation snapshot."""
+    return f"auth:user:{user_id}"
+
+
+def _serialize_cached_user(user: User) -> dict[str, Any]:
+    return {
+        "id": user.id,
+        "email": user.email,
+        "full_name": user.full_name,
+        "auth_provider": user.auth_provider,
+        "google_sub": user.google_sub,
+        "has_password": bool(user.password_hash),
+        "is_active": user.is_active,
+        "is_admin": user.is_admin,
+        "token_version": user.token_version,
+        "created_at": user.created_at.isoformat(),
+    }
+
+
+def _hydrate_cached_user(data: dict[str, Any]) -> User:
+    return User(
+        id=int(data["id"]),
+        email=str(data["email"]),
+        full_name=data.get("full_name"),
+        auth_provider=str(data.get("auth_provider") or "local"),
+        google_sub=data.get("google_sub"),
+        password_hash="__cached__" if data.get("has_password") else None,
+        is_active=bool(data.get("is_active", True)),
+        is_admin=bool(data.get("is_admin", False)),
+        token_version=int(data["token_version"]),
+        deleted=False,
+        created_at=ensure_utc(datetime.fromisoformat(str(data["created_at"]))) or utc_now(),
+    )
+
+
+async def _load_user_from_token(
+    token: str,
+    db: AsyncSession,
+    redis_client: Any = None,
+) -> User:
     """Decode access JWT and validate active user status and token_version."""
     payload = decode_token(token, expected_type="access")
     try:
@@ -37,11 +81,37 @@ async def _load_user_from_token(token: str, db: AsyncSession) -> User:
     except (KeyError, TypeError, ValueError) as exc:
         raise APIUnauthorized(MESSAGE_ERROR_INVALID_TOKEN, error_code="INVALID_TOKEN") from exc
 
-    stmt = select(User).where(User.id == user_id, User.deleted.is_not(True))
+    use_cache = redis_client is not None and settings.ENVIRONMENT != "test"
+    cache_key = user_auth_cache_key(user_id)
+    if use_cache:
+        cached = await cache_get_json(redis_client, cache_key)
+        if cached is not None:
+            try:
+                user = _hydrate_cached_user(cached)
+            except (KeyError, ValueError, TypeError):
+                user = None
+            if user is not None:
+                if not user.is_active:
+                    raise APIForbidden(
+                        MESSAGE_ERROR_ACCOUNT_INACTIVE,
+                        error_code="ACCOUNT_INACTIVE",
+                    )
+                if user.token_version != token_ver:
+                    raise APIUnauthorized(MESSAGE_ERROR_INVALID_TOKEN, error_code="TOKEN_REVOKED")
+                return user
+
+    stmt = select(User).where(User.id == user_id, User.deleted.is_(False))
     result = await db.execute(stmt)
     user = result.scalar_one_or_none()
     if user is None:
         raise APIUnauthorized(MESSAGE_ERROR_INVALID_TOKEN, error_code="USER_NOT_FOUND")
+    if use_cache:
+        await cache_set_json(
+            redis_client,
+            cache_key,
+            _serialize_cached_user(user),
+            _USER_AUTH_CACHE_TTL_SECONDS,
+        )
     if not user.is_active:
         raise APIForbidden(MESSAGE_ERROR_ACCOUNT_INACTIVE, error_code="ACCOUNT_INACTIVE")
     if user.token_version != token_ver:
@@ -106,12 +176,13 @@ async def _load_user_from_api_key(
 async def get_current_user(
     request: Request,
     db: AsyncSession = Depends(get_async_db),
+    redis_client: Any = Depends(get_redis),
 ) -> User:
     """Require an authenticated user from the HttpOnly access cookie."""
     token = request.cookies.get(settings.access_cookie_name)
     if not token:
         raise APIUnauthorized(MESSAGE_ERROR_UNAUTHORIZED, error_code="AUTHENTICATION_REQUIRED")
-    return await _load_user_from_token(token, db)
+    return await _load_user_from_token(token, db, redis_client=redis_client)
 
 
 def require_user_or_api_key(required_scope: str) -> Callable:
@@ -120,6 +191,7 @@ def require_user_or_api_key(required_scope: str) -> Callable:
     async def _dependency(
         request: Request,
         db: AsyncSession = Depends(get_async_db),
+        redis_client: Any = Depends(get_redis),
     ) -> User:
         raw_key = _extract_raw_api_key(request)
         if raw_key is not None:
@@ -127,7 +199,7 @@ def require_user_or_api_key(required_scope: str) -> Callable:
         token = request.cookies.get(settings.access_cookie_name)
         if not token:
             raise APIUnauthorized(MESSAGE_ERROR_UNAUTHORIZED, error_code="AUTHENTICATION_REQUIRED")
-        return await _load_user_from_token(token, db)
+        return await _load_user_from_token(token, db, redis_client=redis_client)
 
     return _dependency
 
@@ -135,6 +207,7 @@ def require_user_or_api_key(required_scope: str) -> Callable:
 async def get_optional_user(
     request: Request,
     db: AsyncSession = Depends(get_async_db),
+    redis_client: Any = Depends(get_redis),
 ) -> User | None:
     """Return authenticated user via API key or access cookie; None for guests.
 
@@ -149,7 +222,7 @@ async def get_optional_user(
     if not token:
         return None
     try:
-        return await _load_user_from_token(token, db)
+        return await _load_user_from_token(token, db, redis_client=redis_client)
     except (APIUnauthorized, APIForbidden):
         # Stale / revoked cookie — treat caller as anonymous guest.
         Log.info("Stale access cookie ignored; treating request as anonymous")

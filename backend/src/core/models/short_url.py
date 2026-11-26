@@ -20,6 +20,14 @@ class ShortUrl(Base):
         Index("ix_short_urls_domain_id", "domain_id"),
         Index("ix_short_urls_user_deleted_created", "user_id", "deleted", "created_at"),
         Index(
+            "ix_short_urls_user_active_created_id",
+            "user_id",
+            "created_at",
+            "id",
+            postgresql_where=text("deleted = false"),
+            sqlite_where=text("deleted = 0"),
+        ),
+        Index(
             "ux_short_urls_default_code",
             "short_code",
             unique=True,

@@ -8,11 +8,12 @@ from urllib.parse import quote
 
 from fastapi import Request
 from fastapi.responses import RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth import google_oauth
+from auth.dependencies import user_auth_cache_key
 from auth.helpers import (
     clear_auth_cookies,
     serialize_user_profile,
@@ -71,6 +72,7 @@ from core.helpers.security import (
 )
 from core.logging_config import Log
 from core.models import ApiKey, PasswordResetToken, User
+from core.redis import cache_delete_key
 from core.response import (
     APIBadRequest,
     APIConflict,
@@ -197,11 +199,19 @@ async def refresh_user_session(db: AsyncSession, request: Request) -> APIRespons
     return response
 
 
-async def logout_user(db: AsyncSession, current_user: User) -> APIResponse:
+async def logout_user(
+    db: AsyncSession,
+    current_user: User,
+    redis_client: Any = None,
+) -> APIResponse:
     """Revoke all active JWT sessions for the user and clear session cookies."""
-    current_user.token_version += 1
-    db.add(current_user)
+    await db.execute(
+        update(User)
+        .where(User.id == current_user.id)
+        .values(token_version=User.token_version + 1)
+    )
     await db.commit()
+    await cache_delete_key(redis_client, user_auth_cache_key(current_user.id))
 
     Log.info("User logged out and tokens revoked", extra={"user_id": current_user.id})
     response = APIResponse(message=MESSAGE_SUCCESS_LOGOUT, data=None)
@@ -221,15 +231,24 @@ async def change_user_password(
     db: AsyncSession,
     current_user: User,
     payload: ChangePasswordRequest,
+    redis_client: Any = None,
 ) -> APIResponse:
     """Update or set password after verifying existing credentials (when present)."""
-    if current_user.password_hash is not None:
+    db_user = (
+        await db.execute(
+            select(User).where(User.id == current_user.id, User.deleted.is_(False))
+        )
+    ).scalar_one_or_none()
+    if db_user is None:
+        raise APIUnauthorized(MESSAGE_ERROR_INVALID_TOKEN, error_code="USER_NOT_FOUND")
+
+    if db_user.password_hash is not None:
         if not payload.current_password:
             raise APIBadRequest(
                 MESSAGE_ERROR_CURRENT_PASSWORD_REQUIRED,
                 error_code="CURRENT_PASSWORD_REQUIRED",
             )
-        if not verify_password(payload.current_password, current_user.password_hash):
+        if not verify_password(payload.current_password, db_user.password_hash):
             raise APIBadRequest(
                 MESSAGE_ERROR_CURRENT_PASSWORD_INVALID,
                 error_code="CURRENT_PASSWORD_INVALID",
@@ -237,17 +256,18 @@ async def change_user_password(
 
     await validate_password_not_breached(payload.new_password)
 
-    current_user.password_hash = hash_password(payload.new_password)
-    current_user.token_version += 1
-    db.add(current_user)
+    db_user.password_hash = hash_password(payload.new_password)
+    db_user.token_version += 1
+    db.add(db_user)
     await db.commit()
-    await db.refresh(current_user)
+    await db.refresh(db_user)
+    await cache_delete_key(redis_client, user_auth_cache_key(db_user.id))
 
-    access_token = create_access_token(current_user.id, current_user.token_version)
-    refresh_token = create_refresh_token(current_user.id, current_user.token_version)
+    access_token = create_access_token(db_user.id, db_user.token_version)
+    refresh_token = create_refresh_token(db_user.id, db_user.token_version)
     csrf_token = generate_csrf_token()
 
-    Log.info("User password updated", extra={"user_id": current_user.id})
+    Log.info("User password updated", extra={"user_id": db_user.id})
     response = APIResponse(message=MESSAGE_SUCCESS_PASSWORD_CHANGED, data=None)
     set_auth_cookies(response, access_token, refresh_token, csrf_token)
     return response
@@ -277,7 +297,11 @@ async def request_password_reset(db: AsyncSession, payload: ForgotPasswordReques
     return APIResponse(message=MESSAGE_SUCCESS_RESET_EMAIL_SENT, data=None)
 
 
-async def complete_password_reset(db: AsyncSession, payload: ResetPasswordRequest) -> APIResponse:
+async def complete_password_reset(
+    db: AsyncSession,
+    payload: ResetPasswordRequest,
+    redis_client: Any = None,
+) -> APIResponse:
     """Validate single-use reset token, update password, and revoke active sessions."""
     now = utc_now()
     digest = sha256_hex(payload.token.strip())
@@ -310,6 +334,7 @@ async def complete_password_reset(db: AsyncSession, payload: ResetPasswordReques
     db.add(user)
     db.add(token_row)
     await db.commit()
+    await cache_delete_key(redis_client, user_auth_cache_key(user.id))
 
     Log.info("User completed password reset", extra={"user_id": user.id})
     return APIResponse(message=MESSAGE_SUCCESS_PASSWORD_RESET, data=None)
@@ -502,6 +527,7 @@ async def complete_google_oauth(
             db.add(user)
             await db.commit()
             await db.refresh(user)
+            await cache_delete_key(redis_client, user_auth_cache_key(user.id))
             Log.info("Linked Google account to existing user", extra={"user_id": user.id})
         else:
             user = User(

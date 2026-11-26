@@ -68,6 +68,35 @@ async def cache_get_json(redis_client: Any, key: str) -> dict[str, Any] | None:
         return None
 
 
+async def cache_get_many_json(
+    redis_client: Any,
+    keys: list[str],
+) -> list[dict[str, Any] | None]:
+    """Fetch multiple JSON payloads in one round-trip using MGET when available."""
+    if redis_client is None or not keys:
+        return [None for _ in keys]
+    try:
+        if hasattr(redis_client, "mget"):
+            raw_values = await redis_client.mget(keys)
+        else:
+            raw_values = [await redis_client.get(k) for k in keys]
+    except RedisError as exc:
+        Log.warning("Redis batch read failed", extra={"keys": keys, "error": str(exc)})
+        return [None for _ in keys]
+
+    parsed_items: list[dict[str, Any] | None] = []
+    for raw in raw_values:
+        if not raw:
+            parsed_items.append(None)
+            continue
+        try:
+            parsed = json.loads(raw)
+            parsed_items.append(parsed if isinstance(parsed, dict) else None)
+        except json.JSONDecodeError:
+            parsed_items.append(None)
+    return parsed_items
+
+
 async def cache_set_json(
     redis_client: Any,
     key: str,
@@ -91,3 +120,30 @@ async def cache_delete_key(redis_client: Any, key: str) -> None:
         await redis_client.delete(key)
     except RedisError as exc:
         Log.warning("Redis cache delete failed", extra={"key": key, "error": str(exc)})
+
+
+async def get_cache_version(redis_client: Any, key: str) -> str:
+    """Read an integer cache-busting version token without crashing on Redis failure."""
+    if redis_client is None:
+        return "0"
+    try:
+        raw = await redis_client.get(key)
+        return str(raw) if raw is not None else "0"
+    except RedisError as exc:
+        Log.warning("Redis version read failed", extra={"key": key, "error": str(exc)})
+        return "0"
+
+
+async def bump_cache_version(redis_client: Any, key: str, ttl_seconds: int = 86400) -> None:
+    """Atomically increment a cache-busting version key (falls back to delete on stubs)."""
+    if redis_client is None:
+        return
+    try:
+        if hasattr(redis_client, "incr"):
+            await redis_client.incr(key)
+            if hasattr(redis_client, "expire"):
+                await redis_client.expire(key, ttl_seconds)
+        else:
+            await redis_client.delete(key)
+    except RedisError as exc:
+        Log.warning("Redis version bump failed", extra={"key": key, "error": str(exc)})

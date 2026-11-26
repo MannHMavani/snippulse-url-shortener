@@ -21,6 +21,7 @@ from apps.admin.schemas import (
     SafetyScanRequest,
     SafetyScanResponse,
 )
+from apps.analytics.services import invalidate_user_analytics_cache
 from apps.links.helpers import link_cache_key
 from core.config import settings
 from core.constants.messages.validation_errors.admin import (
@@ -31,7 +32,7 @@ from core.constants.messages.validation_errors.admin import (
 )
 from core.constants.messages.validation_errors.links import MESSAGE_ERROR_URL_INVALID
 from core.helpers.base import utc_now
-from core.helpers.url_validator import inspect_url_reputation
+from core.helpers.url_validator import BLOCKED_DOMAINS_CACHE_KEY, inspect_url_reputation
 from core.logging_config import Log
 from core.models import AbuseReport, BlockedDomain, CustomDomain, ShortUrl, User
 from core.redis import cache_delete_key
@@ -180,7 +181,7 @@ async def moderate_abuse_report(
             link_status = "paused"
             await cache_delete_key(redis_client, link_cache_key(link.short_code))
             if link.user_id:
-                await cache_delete_key(redis_client, f"analytics:overview:{link.user_id}")
+                await invalidate_user_analytics_cache(redis_client, link.user_id)
     elif payload.action == "delete_and_block":
         target_status = "resolved"
         if link is not None:
@@ -190,7 +191,7 @@ async def moderate_abuse_report(
             link_status = "deleted_and_blocked"
             await cache_delete_key(redis_client, link_cache_key(link.short_code))
             if link.user_id:
-                await cache_delete_key(redis_client, f"analytics:overview:{link.user_id}")
+                await invalidate_user_analytics_cache(redis_client, link.user_id)
 
             # Auto-block domain
             try:
@@ -205,6 +206,7 @@ async def moderate_abuse_report(
                             created_at=now_dt,
                         )
                         db.add(new_blocked)
+                        await cache_delete_key(redis_client, BLOCKED_DOMAINS_CACHE_KEY)
             except Exception as exc:
                 Log.warning("Could not auto-block domain", extra={"error": str(exc)})
     elif payload.action == "dismiss":
@@ -320,10 +322,7 @@ async def add_blocked_domain(
                         link_cache_key(link.short_code, domain_id=link.domain_id),
                     )
                     if link.user_id:
-                        await cache_delete_key(
-                            redis_client,
-                            f"analytics:overview:{link.user_id}",
-                        )
+                        await invalidate_user_analytics_cache(redis_client, link.user_id)
             except Exception as exc:
                 Log.warning(
                     "Could not check link host for domain block",
@@ -341,6 +340,7 @@ async def add_blocked_domain(
                 await cache_delete_key(redis_client, f"domain:{cd.domain}")
 
     await db.commit()
+    await cache_delete_key(redis_client, BLOCKED_DOMAINS_CACHE_KEY)
 
     return AddBlockedDomainResponse(
         domain=BlockedDomainItem.model_validate(blocked),
@@ -348,7 +348,11 @@ async def add_blocked_domain(
     )
 
 
-async def remove_blocked_domain(db: AsyncSession, domain_id: int) -> None:
+async def remove_blocked_domain(
+    db: AsyncSession,
+    domain_id: int,
+    redis_client: Any = None,
+) -> None:
     """Remove a blocked domain record by ID."""
     stmt = select(BlockedDomain).where(BlockedDomain.id == domain_id)
     blocked = (await db.execute(stmt)).scalar_one_or_none()
@@ -357,6 +361,7 @@ async def remove_blocked_domain(db: AsyncSession, domain_id: int) -> None:
 
     await db.delete(blocked)
     await db.commit()
+    await cache_delete_key(redis_client, BLOCKED_DOMAINS_CACHE_KEY)
 
 
 async def run_safety_scan(

@@ -18,6 +18,13 @@ class CustomDomain(Base):
     __table_args__ = (
         Index("ix_custom_domains_user_id", "user_id"),
         Index(
+            "ix_custom_domains_user_active_created",
+            "user_id",
+            "created_at",
+            postgresql_where=text("deleted = false"),
+            sqlite_where=text("deleted = 0"),
+        ),
+        Index(
             "ux_custom_domains_verified_domain",
             "domain",
             unique=True,

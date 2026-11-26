@@ -40,6 +40,7 @@ async def analytics_overview(
     end_date: date | None = Query(default=None),
     current_user: User = Depends(require_user_or_api_key("analytics:read")),
     db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
 ) -> APIResponse:
     """Get aggregated KPIs and daily click series for the signed-in user."""
     return await get_overview(
@@ -48,6 +49,7 @@ async def analytics_overview(
         days=days,
         start_date=start_date,
         end_date=end_date,
+        redis_client=redis_client,
     )
 
 
@@ -167,6 +169,7 @@ async def link_analytics(
     end_date: date | None = Query(default=None),
     current_user: User = Depends(require_user_or_api_key("analytics:read")),
     db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
 ) -> APIResponse:
     """Get detailed time-series and client/country breakdowns for an owned link."""
     return await get_link_analytics(
@@ -176,6 +179,7 @@ async def link_analytics(
         days=days,
         start_date=start_date,
         end_date=end_date,
+        redis_client=redis_client,
     )
 
 

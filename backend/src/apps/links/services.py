@@ -12,7 +12,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.analytics.helpers import render_csv_bytes
-from apps.analytics.services import record_click
+from apps.analytics.services import invalidate_user_analytics_cache, record_click
 from apps.analytics.stream_buffer import enqueue_click_event, publish_live_click
 from apps.domains.helpers import custom_domain_cache_key, is_primary_host
 from apps.links.helpers import (
@@ -68,7 +68,7 @@ from core.helpers.turnstile import verify_turnstile_token
 from core.helpers.url_validator import validate_and_normalize_url
 from core.logging_config import Log
 from core.models import AbuseReport, CustomDomain, ShortUrl, User
-from core.redis import cache_delete_key, cache_get_json, cache_set_json
+from core.redis import cache_delete_key, cache_get_json, cache_get_many_json, cache_set_json
 from core.response import (
     APIBadRequest,
     APIConflict,
@@ -97,7 +97,7 @@ async def _get_owned_link_or_404(
     stmt = select(ShortUrl).where(
         ShortUrl.id == link_id,
         ShortUrl.user_id == user_id,
-        ShortUrl.deleted.is_not(True),
+        ShortUrl.deleted.is_(False),
     )
     link = (await db.execute(stmt)).scalar_one_or_none()
     if link is None:
@@ -187,7 +187,7 @@ async def create_short_link(
         chk_alias = select(ShortUrl.id).where(
             ShortUrl.short_code == alias,
             domain_cond,
-            ShortUrl.deleted.is_not(True),
+            ShortUrl.deleted.is_(False),
         )
         if (await db.execute(chk_alias)).scalar_one_or_none() is not None:
             raise APIConflict(MESSAGE_ERROR_ALIAS_TAKEN, error_code="ALIAS_ALREADY_EXISTS")
@@ -211,24 +211,11 @@ async def create_short_link(
         except IntegrityError as exc:
             await db.rollback()
             raise APIConflict(MESSAGE_ERROR_ALIAS_TAKEN, error_code="ALIAS_ALREADY_EXISTS") from exc
-        await db.refresh(link)
     else:
         link = None
         for _ in range(MAX_SHORTCODE_ATTEMPTS):
             candidate = generate_short_code()
             if candidate.lower() in RESERVED_SLUGS:
-                continue
-            domain_cond = (
-                ShortUrl.domain_id == payload.domain_id
-                if payload.domain_id is not None
-                else ShortUrl.domain_id.is_(None)
-            )
-            chk_cand = select(ShortUrl.id).where(
-                ShortUrl.short_code == candidate,
-                domain_cond,
-                ShortUrl.deleted.is_not(True),
-            )
-            if (await db.execute(chk_cand)).scalar_one_or_none() is not None:
                 continue
 
             attempt = ShortUrl(
@@ -247,7 +234,6 @@ async def create_short_link(
             db.add(attempt)
             try:
                 await db.commit()
-                await db.refresh(attempt)
                 link = attempt
                 break
             except IntegrityError:
@@ -263,6 +249,8 @@ async def create_short_link(
         redis_client,
         negative_cache_key(link.short_code, domain_id=link.domain_id),
     )
+    if current_user is not None:
+        await invalidate_user_analytics_cache(redis_client, current_user.id)
     Log.info(
         "Short link created",
         extra={
@@ -304,7 +292,7 @@ async def list_user_links(
 ) -> APIResponse:
     """List paginated links strictly owned by user_id with optional filtering."""
     now = utc_now()
-    filters: list[Any] = [ShortUrl.user_id == user_id, ShortUrl.deleted.is_not(True)]
+    filters: list[Any] = [ShortUrl.user_id == user_id, ShortUrl.deleted.is_(False)]
 
     if search and search.strip():
         escaped = f"%{_escape_like(search.strip())}%"
@@ -343,14 +331,12 @@ async def list_user_links(
             )
         )
 
-    count_stmt = select(func.count(ShortUrl.id)).where(*filters)
-    total = int((await db.execute(count_stmt)).scalar_one() or 0)
-
+    total_col = func.count(ShortUrl.id).over().label("_total_count")
     list_stmt = (
-        select(ShortUrl, CustomDomain.domain)
+        select(ShortUrl, CustomDomain.domain, total_col)
         .outerjoin(
             CustomDomain,
-            (ShortUrl.domain_id == CustomDomain.id) & (CustomDomain.deleted.is_not(True)),
+            (ShortUrl.domain_id == CustomDomain.id) & (CustomDomain.deleted.is_(False)),
         )
         .where(*filters)
         .order_by(ShortUrl.created_at.desc(), ShortUrl.id.desc())
@@ -358,6 +344,13 @@ async def list_user_links(
         .offset(offset)
     )
     rows = (await db.execute(list_stmt)).all()
+    if rows:
+        total = int(rows[0][2] or 0)
+    elif offset == 0:
+        total = 0
+    else:
+        count_stmt = select(func.count(ShortUrl.id)).where(*filters)
+        total = int((await db.execute(count_stmt)).scalar_one() or 0)
 
     payload = PaginatedLinksResponse(
         items=[serialize_short_url(row[0], domain_name=row[1]) for row in rows],
@@ -494,6 +487,7 @@ async def update_user_link(
     await db.refresh(link)
 
     await cache_delete_key(redis_client, link_cache_key(link.short_code, domain_id=link.domain_id))
+    await invalidate_user_analytics_cache(redis_client, user_id)
     domain_name: str | None = None
     if link.domain_id:
         dom_stmt = select(CustomDomain.domain).where(CustomDomain.id == link.domain_id)
@@ -521,6 +515,7 @@ async def delete_user_link(
     await db.commit()
 
     await cache_delete_key(redis_client, link_cache_key(link.short_code, domain_id=link.domain_id))
+    await invalidate_user_analytics_cache(redis_client, user_id)
     Log.info("Short link deleted", extra={"link_id": link.id, "short_code": link.short_code})
 
     return APIResponse(message=MESSAGE_SUCCESS_LINK_DELETED, data=None)
@@ -556,6 +551,7 @@ async def bulk_update_user_links(
 
     for code, did in affected_rows:
         await cache_delete_key(redis_client, link_cache_key(code, domain_id=did))
+    await invalidate_user_analytics_cache(redis_client, user_id)
 
     Log.info(
         "Bulk link action applied",
@@ -571,13 +567,14 @@ async def claim_anonymous_links(
     db: AsyncSession,
     user_id: int,
     payload: ClaimLinksRequest,
+    redis_client: Any = None,
 ) -> APIResponse:
     """Transfer ownership of unclaimed anonymous links matching single-use claim tokens."""
     codes = [item.short_code.strip() for item in payload.claims]
     stmt = select(ShortUrl).where(
         ShortUrl.short_code.in_(codes),
         ShortUrl.user_id.is_(None),
-        ShortUrl.deleted.is_not(True),
+        ShortUrl.deleted.is_(False),
         ShortUrl.claim_token_hash.is_not(None),
     )
     candidates = {row.short_code: row for row in (await db.execute(stmt)).scalars().all()}
@@ -596,6 +593,7 @@ async def claim_anonymous_links(
         raise APIBadRequest(MESSAGE_ERROR_CLAIM_INVALID, error_code="NO_LINKS_CLAIMED")
 
     await db.commit()
+    await invalidate_user_analytics_cache(redis_client, user_id)
     Log.info("Claimed anonymous links", extra={"user_id": user_id, "count": len(claimed_codes)})
     return APIResponse(
         message=MESSAGE_SUCCESS_LINKS_CLAIMED,
@@ -832,7 +830,10 @@ async def resolve_and_redirect(
             )
 
     neg_key = negative_cache_key(short_code, domain_id=domain_id)
-    if await cache_get_json(redis_client, neg_key) is not None:
+    cache_key = link_cache_key(short_code, domain_id=domain_id)
+    neg_cached, cached = await cache_get_many_json(redis_client, [neg_key, cache_key])
+
+    if neg_cached is not None:
         if custom_404_url:
             raise APINotFound(
                 MESSAGE_ERROR_LINK_NOT_FOUND,
@@ -840,9 +841,6 @@ async def resolve_and_redirect(
                 data={"reason": "not_found", "custom_404_url": custom_404_url},
             )
         raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
-
-    cache_key = link_cache_key(short_code, domain_id=domain_id)
-    cached = await cache_get_json(redis_client, cache_key)
 
     if cached is not None:
         link_id = int(cached["id"])
@@ -862,7 +860,7 @@ async def resolve_and_redirect(
         stmt = select(ShortUrl).where(
             ShortUrl.short_code == short_code,
             domain_cond,
-            ShortUrl.deleted.is_not(True),
+            ShortUrl.deleted.is_(False),
         )
         link = (await db.execute(stmt)).scalar_one_or_none()
         if link is None:

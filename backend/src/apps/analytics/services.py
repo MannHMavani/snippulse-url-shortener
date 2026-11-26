@@ -3,9 +3,10 @@
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from fastapi import Response
-from sqlalchemy import case, func, select, update
+from sqlalchemy import case, func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.analytics.helpers import (
@@ -35,7 +36,27 @@ from core.helpers.geoip import resolve_country_code
 from core.helpers.security import hash_ip
 from core.logging_config import Log
 from core.models import CustomDomain, ShortUrl, UrlClick
+from core.redis import (
+    bump_cache_version,
+    cache_get_json,
+    cache_set_json,
+    get_cache_version,
+)
 from core.response import APINotFound, APIResponse
+
+_ANALYTICS_CACHE_TTL_SECONDS = 60
+
+
+def analytics_user_version_key(user_id: int) -> str:
+    """Return Redis cache-busting version key scoped to a user's analytics."""
+    return f"analytics:ver:{user_id}"
+
+
+async def invalidate_user_analytics_cache(redis_client: Any, user_id: int | None) -> None:
+    """Invalidate all cached overview/link analytics entries for user_id in O(1)."""
+    if user_id is None or redis_client is None:
+        return
+    await bump_cache_version(redis_client, analytics_user_version_key(user_id))
 
 
 @dataclass
@@ -62,12 +83,14 @@ def _day_bucket_expr(db: AsyncSession):
 async def record_clicks_batch(
     session_factory: async_sessionmaker[AsyncSession],
     events: list[ClickEventData],
+    redis_client: Any = None,
 ) -> None:
     """Persist a batch of click telemetry rows and aggregated counters in one transaction."""
     if not events:
         return
 
     try:
+        affected_user_ids: list[int] = []
         async with session_factory() as db:
             counter_increments: Counter[int] = Counter()
             latest_clicks: dict[int, datetime] = {}
@@ -109,7 +132,21 @@ async def record_clicks_batch(
                 )
                 await db.execute(stmt)
 
+            if redis_client is not None and settings.ENVIRONMENT != "test":
+                link_ids = list({ev.short_url_id for ev in events})
+                owner_stmt = (
+                    select(ShortUrl.user_id)
+                    .where(ShortUrl.id.in_(link_ids), ShortUrl.user_id.is_not(None))
+                    .distinct()
+                )
+                affected_user_ids = [
+                    int(uid) for uid in (await db.execute(owner_stmt)).scalars().all()
+                ]
+
             await db.commit()
+
+        for uid in affected_user_ids:
+            await invalidate_user_analytics_cache(redis_client, uid)
     except Exception as exc:
         Log.error(
             "Failed to record click batch",
@@ -154,12 +191,27 @@ async def get_overview(
     days: int = 30,
     start_date: date | None = None,
     end_date: date | None = None,
+    redis_client: Any = None,
 ) -> APIResponse:
     """Return account-wide link KPIs and daily click/visitor time-series."""
     now = utc_now()
     start_day, end_day, start_dt, end_dt, span_days, _is_custom = resolve_date_window(
         days, start_date, end_date
     )
+
+    use_cache = redis_client is not None and settings.ENVIRONMENT != "test"
+    cache_key: str | None = None
+    if use_cache:
+        ver = await get_cache_version(redis_client, analytics_user_version_key(user_id))
+        cache_key = (
+            f"analytics:overview:{user_id}:v{ver}:{start_day.isoformat()}:{end_day.isoformat()}"
+        )
+        cached_payload = await cache_get_json(redis_client, cache_key)
+        if cached_payload is not None:
+            return APIResponse(
+                message=MESSAGE_SUCCESS_OVERVIEW_FETCHED,
+                data=cached_payload,
+            )
 
     active_condition = (
         ShortUrl.is_active.is_(True)
@@ -172,50 +224,85 @@ async def get_overview(
         func.count(ShortUrl.id),
         func.coalesce(func.sum(case((active_condition, 1), else_=0)), 0),
         func.coalesce(func.sum(ShortUrl.click_count), 0),
-    ).where(ShortUrl.user_id == user_id, ShortUrl.deleted.is_not(True))
+    ).where(ShortUrl.user_id == user_id, ShortUrl.deleted.is_(False))
     kpi_row = (await db.execute(kpi_stmt)).one()
 
-    period_stmt = (
-        select(
-            func.count(UrlClick.id),
-            func.count(func.distinct(UrlClick.ip_hash)),
-        )
-        .select_from(UrlClick)
-        .join(ShortUrl, UrlClick.short_url_id == ShortUrl.id)
-        .where(
-            ShortUrl.user_id == user_id,
-            ShortUrl.deleted.is_not(True),
-            UrlClick.clicked_at >= start_dt,
-            UrlClick.clicked_at < end_dt,
-        )
-    )
-    period_row = (await db.execute(period_stmt)).one()
-    period_clicks = int(period_row[0] or 0)
-    unique_visitors = int(period_row[1] or 0)
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    counts_by_day: dict[str, tuple[int, int]] = {}
+    period_clicks = 0
+    unique_visitors = 0
 
-    day_expr = _day_bucket_expr(db)
-    series_stmt = (
-        select(
-            day_expr.label("day"),
-            func.count(UrlClick.id),
-            func.count(func.distinct(UrlClick.ip_hash)),
+    if dialect_name == "postgresql":
+        combined_sql = text(
+            """
+            SELECT
+                date(timezone('UTC', uc.clicked_at)) AS day,
+                GROUPING(date(timezone('UTC', uc.clicked_at))) AS is_total,
+                COUNT(uc.id) AS clicks,
+                COUNT(DISTINCT uc.ip_hash) AS uniq
+            FROM url_clicks uc
+            JOIN short_urls su ON uc.short_url_id = su.id
+            WHERE su.user_id = :user_id
+              AND su.deleted IS FALSE
+              AND uc.clicked_at >= :start_dt
+              AND uc.clicked_at < :end_dt
+            GROUP BY GROUPING SETS ((date(timezone('UTC', uc.clicked_at))), ())
+            """
         )
-        .select_from(UrlClick)
-        .join(ShortUrl, UrlClick.short_url_id == ShortUrl.id)
-        .where(
-            ShortUrl.user_id == user_id,
-            ShortUrl.deleted.is_not(True),
-            UrlClick.clicked_at >= start_dt,
-            UrlClick.clicked_at < end_dt,
+        combined_rows = (
+            await db.execute(
+                combined_sql,
+                {"user_id": user_id, "start_dt": start_dt, "end_dt": end_dt},
+            )
+        ).all()
+        for day_val, is_total, clicks_val, uniq_val in combined_rows:
+            if int(is_total) == 1:
+                period_clicks = int(clicks_val or 0)
+                unique_visitors = int(uniq_val or 0)
+            elif day_val is not None:
+                counts_by_day[str(day_val)[:10]] = (int(clicks_val or 0), int(uniq_val or 0))
+    else:
+        period_stmt = (
+            select(
+                func.count(UrlClick.id),
+                func.count(func.distinct(UrlClick.ip_hash)),
+            )
+            .select_from(UrlClick)
+            .join(ShortUrl, UrlClick.short_url_id == ShortUrl.id)
+            .where(
+                ShortUrl.user_id == user_id,
+                ShortUrl.deleted.is_(False),
+                UrlClick.clicked_at >= start_dt,
+                UrlClick.clicked_at < end_dt,
+            )
         )
-        .group_by(day_expr)
-    )
-    series_rows = (await db.execute(series_stmt)).all()
-    counts_by_day = {
-        str(row[0])[:10]: (int(row[1]), int(row[2]))
-        for row in series_rows
-        if row[0] is not None
-    }
+        period_row = (await db.execute(period_stmt)).one()
+        period_clicks = int(period_row[0] or 0)
+        unique_visitors = int(period_row[1] or 0)
+
+        day_expr = _day_bucket_expr(db)
+        series_stmt = (
+            select(
+                day_expr.label("day"),
+                func.count(UrlClick.id),
+                func.count(func.distinct(UrlClick.ip_hash)),
+            )
+            .select_from(UrlClick)
+            .join(ShortUrl, UrlClick.short_url_id == ShortUrl.id)
+            .where(
+                ShortUrl.user_id == user_id,
+                ShortUrl.deleted.is_(False),
+                UrlClick.clicked_at >= start_dt,
+                UrlClick.clicked_at < end_dt,
+            )
+            .group_by(day_expr)
+        )
+        series_rows = (await db.execute(series_stmt)).all()
+        counts_by_day = {
+            str(row[0])[:10]: (int(row[1]), int(row[2]))
+            for row in series_rows
+            if row[0] is not None
+        }
 
     payload = AnalyticsOverviewResponse(
         total_links=int(kpi_row[0] or 0),
@@ -228,9 +315,12 @@ async def get_overview(
         end_date=end_day.isoformat(),
         daily_series=fill_daily_series(start_day, end_day, counts_by_day),
     )
+    dumped = payload.model_dump(mode=STRING_JSON)
+    if use_cache and cache_key is not None:
+        await cache_set_json(redis_client, cache_key, dumped, _ANALYTICS_CACHE_TTL_SECONDS)
     return APIResponse(
         message=MESSAGE_SUCCESS_OVERVIEW_FETCHED,
-        data=payload.model_dump(mode=STRING_JSON),
+        data=dumped,
     )
 
 
@@ -273,7 +363,7 @@ async def _build_link_analytics_payload(
     link_stmt = select(ShortUrl).where(
         ShortUrl.id == link_id,
         ShortUrl.user_id == user_id,
-        ShortUrl.deleted.is_not(True),
+        ShortUrl.deleted.is_(False),
     )
     link = (await db.execute(link_stmt)).scalar_one_or_none()
     if link is None:
@@ -283,52 +373,174 @@ async def _build_link_analytics_payload(
         days, start_date, end_date
     )
 
-    period_stmt = select(
-        func.count(UrlClick.id),
-        func.count(func.distinct(UrlClick.ip_hash)),
-    ).where(
-        UrlClick.short_url_id == link.id,
-        UrlClick.clicked_at >= start_dt,
-        UrlClick.clicked_at < end_dt,
-    )
-    period_row = (await db.execute(period_stmt)).one()
+    dialect_name = db.bind.dialect.name if db.bind is not None else ""
+    period_clicks = 0
+    unique_visitors = 0
+    counts_by_day: dict[str, tuple[int, int]] = {}
+    top_referrers: list[BreakdownItem] = []
+    browsers: list[BreakdownItem] = []
+    operating_systems: list[BreakdownItem] = []
+    devices: list[BreakdownItem] = []
+    countries: list[BreakdownItem] = []
 
-    day_expr = _day_bucket_expr(db)
-    series_stmt = (
-        select(
-            day_expr.label("day"),
+    if dialect_name == "postgresql":
+        # Single Index-Only Scan over ix_url_clicks_analytics_cover replaces 7 round-trips.
+        grouped_sql = text(
+            """
+            WITH base AS (
+                SELECT
+                    date(timezone('UTC', clicked_at)) AS day,
+                    referrer_domain,
+                    browser,
+                    os,
+                    device_type,
+                    country,
+                    ip_hash
+                FROM url_clicks
+                WHERE short_url_id = :link_id
+                  AND clicked_at >= :start_dt
+                  AND clicked_at < :end_dt
+            )
+            SELECT
+                GROUPING(day) AS g_day,
+                GROUPING(referrer_domain) AS g_ref,
+                GROUPING(browser) AS g_browser,
+                GROUPING(os) AS g_os,
+                GROUPING(device_type) AS g_device,
+                GROUPING(country) AS g_country,
+                day,
+                referrer_domain,
+                browser,
+                os,
+                device_type,
+                country,
+                COUNT(*) AS cnt,
+                CASE
+                    WHEN GROUPING(day) = 0 OR (
+                        GROUPING(day) = 1 AND GROUPING(referrer_domain) = 1
+                        AND GROUPING(browser) = 1 AND GROUPING(os) = 1
+                        AND GROUPING(device_type) = 1 AND GROUPING(country) = 1
+                    ) THEN COUNT(DISTINCT ip_hash)
+                    ELSE 0
+                END AS uniq
+            FROM base
+            GROUP BY GROUPING SETS (
+                (),
+                (day),
+                (referrer_domain),
+                (browser),
+                (os),
+                (device_type),
+                (country)
+            )
+            """
+        )
+        rows = (
+            await db.execute(
+                grouped_sql,
+                {"link_id": link.id, "start_dt": start_dt, "end_dt": end_dt},
+            )
+        ).all()
+
+        ref_items: list[BreakdownItem] = []
+        browser_items: list[BreakdownItem] = []
+        os_items: list[BreakdownItem] = []
+        device_items: list[BreakdownItem] = []
+        country_items: list[BreakdownItem] = []
+
+        for row in rows:
+            g_day, g_ref, g_browser, g_os, g_device, g_country = (
+                int(row[0]),
+                int(row[1]),
+                int(row[2]),
+                int(row[3]),
+                int(row[4]),
+                int(row[5]),
+            )
+            cnt = int(row[12] or 0)
+            uniq = int(row[13] or 0)
+
+            if (g_day, g_ref, g_browser, g_os, g_device, g_country) == (1, 1, 1, 1, 1, 1):
+                period_clicks = cnt
+                unique_visitors = uniq
+            elif g_day == 0:
+                if row[6] is not None:
+                    counts_by_day[str(row[6])[:10]] = (cnt, uniq)
+            elif g_ref == 0:
+                ref_items.append(
+                    BreakdownItem(label=str(row[7]) if row[7] else "Direct", count=cnt)
+                )
+            elif g_browser == 0:
+                browser_items.append(
+                    BreakdownItem(label=str(row[8]) if row[8] else "Unknown", count=cnt)
+                )
+            elif g_os == 0:
+                os_items.append(
+                    BreakdownItem(label=str(row[9]) if row[9] else "Unknown", count=cnt)
+                )
+            elif g_device == 0:
+                device_items.append(
+                    BreakdownItem(label=str(row[10]) if row[10] else "Other", count=cnt)
+                )
+            elif g_country == 0:
+                country_items.append(
+                    BreakdownItem(label=str(row[11]) if row[11] else "Unknown", count=cnt)
+                )
+
+        top_referrers = sorted(ref_items, key=lambda item: item.count, reverse=True)[:10]
+        browsers = sorted(browser_items, key=lambda item: item.count, reverse=True)[:10]
+        operating_systems = sorted(os_items, key=lambda item: item.count, reverse=True)[:10]
+        devices = sorted(device_items, key=lambda item: item.count, reverse=True)[:10]
+        countries = sorted(country_items, key=lambda item: item.count, reverse=True)[:10]
+    else:
+        period_stmt = select(
             func.count(UrlClick.id),
             func.count(func.distinct(UrlClick.ip_hash)),
-        )
-        .where(
+        ).where(
             UrlClick.short_url_id == link.id,
             UrlClick.clicked_at >= start_dt,
             UrlClick.clicked_at < end_dt,
         )
-        .group_by(day_expr)
-    )
-    series_rows = (await db.execute(series_stmt)).all()
-    counts_by_day = {
-        str(row[0])[:10]: (int(row[1]), int(row[2]))
-        for row in series_rows
-        if row[0] is not None
-    }
+        period_row = (await db.execute(period_stmt)).one()
+        period_clicks = int(period_row[0] or 0)
+        unique_visitors = int(period_row[1] or 0)
 
-    top_referrers = await _fetch_breakdown(
-        db, link.id, UrlClick.referrer_domain, start_dt, end_dt, default_label="Direct"
-    )
-    browsers = await _fetch_breakdown(
-        db, link.id, UrlClick.browser, start_dt, end_dt, default_label="Unknown"
-    )
-    operating_systems = await _fetch_breakdown(
-        db, link.id, UrlClick.os, start_dt, end_dt, default_label="Unknown"
-    )
-    devices = await _fetch_breakdown(
-        db, link.id, UrlClick.device_type, start_dt, end_dt, default_label="Other"
-    )
-    countries = await _fetch_breakdown(
-        db, link.id, UrlClick.country, start_dt, end_dt, default_label="Unknown"
-    )
+        day_expr = _day_bucket_expr(db)
+        series_stmt = (
+            select(
+                day_expr.label("day"),
+                func.count(UrlClick.id),
+                func.count(func.distinct(UrlClick.ip_hash)),
+            )
+            .where(
+                UrlClick.short_url_id == link.id,
+                UrlClick.clicked_at >= start_dt,
+                UrlClick.clicked_at < end_dt,
+            )
+            .group_by(day_expr)
+        )
+        series_rows = (await db.execute(series_stmt)).all()
+        counts_by_day = {
+            str(row[0])[:10]: (int(row[1]), int(row[2]))
+            for row in series_rows
+            if row[0] is not None
+        }
+
+        top_referrers = await _fetch_breakdown(
+            db, link.id, UrlClick.referrer_domain, start_dt, end_dt, default_label="Direct"
+        )
+        browsers = await _fetch_breakdown(
+            db, link.id, UrlClick.browser, start_dt, end_dt, default_label="Unknown"
+        )
+        operating_systems = await _fetch_breakdown(
+            db, link.id, UrlClick.os, start_dt, end_dt, default_label="Unknown"
+        )
+        devices = await _fetch_breakdown(
+            db, link.id, UrlClick.device_type, start_dt, end_dt, default_label="Other"
+        )
+        countries = await _fetch_breakdown(
+            db, link.id, UrlClick.country, start_dt, end_dt, default_label="Unknown"
+        )
 
     short_url = f"{settings.SHORT_BASE_URL.rstrip('/')}/{link.short_code}"
     return (
@@ -349,8 +561,8 @@ async def _build_link_analytics_payload(
             days=span_days,
             start_date=start_day.isoformat(),
             end_date=end_day.isoformat(),
-            period_clicks=int(period_row[0] or 0),
-            unique_visitors=int(period_row[1] or 0),
+            period_clicks=period_clicks,
+            unique_visitors=unique_visitors,
             daily_series=fill_daily_series(start_day, end_day, counts_by_day),
             top_referrers=top_referrers,
             browsers=browsers,
@@ -369,14 +581,36 @@ async def get_link_analytics(
     days: int = 30,
     start_date: date | None = None,
     end_date: date | None = None,
+    redis_client: Any = None,
 ) -> APIResponse:
     """Return time-series and referrer/client/country breakdowns for an owned short link."""
+    start_day, end_day, _start_dt, _end_dt, _span_days, _is_custom = resolve_date_window(
+        days, start_date, end_date
+    )
+    use_cache = redis_client is not None and settings.ENVIRONMENT != "test"
+    cache_key: str | None = None
+    if use_cache:
+        ver = await get_cache_version(redis_client, analytics_user_version_key(user_id))
+        cache_key = (
+            f"analytics:link:{link_id}:u{user_id}:v{ver}:"
+            f"{start_day.isoformat()}:{end_day.isoformat()}"
+        )
+        cached_payload = await cache_get_json(redis_client, cache_key)
+        if cached_payload is not None:
+            return APIResponse(
+                message=MESSAGE_SUCCESS_LINK_ANALYTICS_FETCHED,
+                data=cached_payload,
+            )
+
     payload, _ = await _build_link_analytics_payload(
         db, link_id, user_id, days, start_date=start_date, end_date=end_date
     )
+    dumped = payload.model_dump(mode=STRING_JSON)
+    if use_cache and cache_key is not None:
+        await cache_set_json(redis_client, cache_key, dumped, _ANALYTICS_CACHE_TTL_SECONDS)
     return APIResponse(
         message=MESSAGE_SUCCESS_LINK_ANALYTICS_FETCHED,
-        data=payload.model_dump(mode=STRING_JSON),
+        data=dumped,
     )
 
 
