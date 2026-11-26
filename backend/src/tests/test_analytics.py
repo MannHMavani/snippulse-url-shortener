@@ -326,6 +326,29 @@ async def test_live_geo_coordinates_and_city_sanitization(
     assert ev["latitude"] == 51.5074
     assert ev["longitude"] == -0.1278
 
+    # Vercel edge geo headers take precedence over downstream Cloudflare proxy US headers
+    fake_redis.published.clear()
+    await client.get(
+        "/live-geo",
+        headers={
+            "X-Forwarded-For": "203.0.113.99",
+            "X-Vercel-IP-Country": "IN",
+            "X-Vercel-IP-City": "Mumbai",
+            "X-Vercel-IP-Latitude": "19.0760",
+            "X-Vercel-IP-Longitude": "72.8777",
+            "CF-IPCountry": "US",
+            "CF-IPCity": "Ashburn",
+        },
+        follow_redirects=False,
+    )
+    assert len(fake_redis.published) == 1
+    _chan, raw_msg_in = fake_redis.published[0]
+    ev_in = json.loads(raw_msg_in)
+    assert ev_in["country"] == "IN"
+    assert ev_in["city"] == "Mumbai"
+    assert ev_in["latitude"] == 19.076
+    assert ev_in["longitude"] == 72.8777
+
     # domain_id=0 filters cleanly to primary/default domain
     snap_default = await client.get("/api/v1/analytics/live?domain_id=0&once=true")
     assert snap_default.status_code == 200

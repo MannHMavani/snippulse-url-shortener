@@ -38,16 +38,28 @@ export async function GET(
     'x-real-ip',
     'cf-ipcountry',
     'x-country-code',
+    'x-vercel-ip-country',
     'cf-ipcity',
     'cf-iplatitude',
     'cf-iplongitude',
     'x-geo-city',
     'x-geo-lat',
-    'x-geo-lon'
+    'x-geo-lon',
+    'x-vercel-ip-latitude',
+    'x-vercel-ip-longitude'
   ]
   for (const key of copyKeys) {
     const val = request.headers.get(key)
     if (val) forwardHeaders.set(key, val)
+  }
+
+  const rawVercelCity = request.headers.get('x-vercel-ip-city')
+  if (rawVercelCity) {
+    try {
+      forwardHeaders.set('x-vercel-ip-city', decodeURIComponent(rawVercelCity))
+    } catch {
+      forwardHeaders.set('x-vercel-ip-city', rawVercelCity)
+    }
   }
 
   const reqHost =

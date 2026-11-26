@@ -949,8 +949,23 @@ async def resolve_and_redirect(
     user_agent = request.headers.get("User-Agent")
     referer = request.headers.get("Referer")
     client_ip = extract_client_ip(request)
-    cf_country = request.headers.get("CF-IPCountry")
-    x_country = request.headers.get("X-Country-Code")
+    raw_vercel_country = request.headers.get("X-Vercel-IP-Country")
+    has_valid_vercel_geo = bool(
+        raw_vercel_country
+        and len(raw_vercel_country.strip()) == 2
+        and raw_vercel_country.strip().isalpha()
+        and raw_vercel_country.strip().upper() not in {"XX", "T1"}
+    )
+    cf_country = None if has_valid_vercel_geo else request.headers.get("CF-IPCountry")
+    x_country = (
+        raw_vercel_country if has_valid_vercel_geo else request.headers.get("X-Country-Code")
+    )
+    cf_city = None if has_valid_vercel_geo else request.headers.get("CF-IPCity")
+    cf_lat = None if has_valid_vercel_geo else request.headers.get("CF-IPLatitude")
+    cf_lon = None if has_valid_vercel_geo else request.headers.get("CF-IPLongitude")
+    x_city = request.headers.get("X-Vercel-IP-City") or request.headers.get("X-Geo-City")
+    x_lat = request.headers.get("X-Vercel-IP-Latitude") or request.headers.get("X-Geo-Lat")
+    x_lon = request.headers.get("X-Vercel-IP-Longitude") or request.headers.get("X-Geo-Lon")
 
     queued = await enqueue_click_event(
         redis_client,
@@ -975,12 +990,12 @@ async def resolve_and_redirect(
         client_ip=client_ip,
         cf_country=cf_country,
         x_country=x_country,
-        cf_city=request.headers.get("CF-IPCity"),
-        x_city=request.headers.get("X-Geo-City"),
-        cf_lat=request.headers.get("CF-IPLatitude"),
-        cf_lon=request.headers.get("CF-IPLongitude"),
-        x_lat=request.headers.get("X-Geo-Lat"),
-        x_lon=request.headers.get("X-Geo-Lon"),
+        cf_city=cf_city,
+        x_city=x_city,
+        cf_lat=cf_lat,
+        cf_lon=cf_lon,
+        x_lat=x_lat,
+        x_lon=x_lon,
         clicked_at=now,
     )
     if not queued:
