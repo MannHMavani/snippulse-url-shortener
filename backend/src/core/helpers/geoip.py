@@ -69,8 +69,12 @@ def resolve_country_code(
     cf_country: str | None = None,
     x_country: str | None = None,
 ) -> str | None:
-    """Resolve 2-letter ISO country code from edge headers or local GeoLite2 DB."""
-    for candidate in (cf_country, x_country):
+    """Resolve 2-letter ISO country code from edge headers or local GeoLite2 DB.
+
+    Prefers x_country (upstream edge proxy like Vercel) over cf_country
+    (downstream proxy like Render Cloudflare) to ensure accurate geo attribution.
+    """
+    for candidate in (x_country, cf_country):
         if candidate:
             code = candidate.strip().upper()
             if _ISO_COUNTRY.match(code) and code not in _IGNORED_CODES:

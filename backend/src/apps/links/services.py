@@ -949,20 +949,20 @@ async def resolve_and_redirect(
     user_agent = request.headers.get("User-Agent")
     referer = request.headers.get("Referer")
     client_ip = extract_client_ip(request)
-    raw_vercel_country = request.headers.get("X-Vercel-IP-Country")
-    has_valid_vercel_geo = bool(
-        raw_vercel_country
-        and len(raw_vercel_country.strip()) == 2
-        and raw_vercel_country.strip().isalpha()
-        and raw_vercel_country.strip().upper() not in {"XX", "T1"}
+    raw_upstream_country = (
+        request.headers.get("X-Vercel-IP-Country") or request.headers.get("X-Country-Code")
     )
-    cf_country = None if has_valid_vercel_geo else request.headers.get("CF-IPCountry")
-    x_country = (
-        raw_vercel_country if has_valid_vercel_geo else request.headers.get("X-Country-Code")
+    has_valid_upstream_geo = bool(
+        raw_upstream_country
+        and len(raw_upstream_country.strip()) == 2
+        and raw_upstream_country.strip().isalpha()
+        and raw_upstream_country.strip().upper() not in {"XX", "T1"}
     )
-    cf_city = None if has_valid_vercel_geo else request.headers.get("CF-IPCity")
-    cf_lat = None if has_valid_vercel_geo else request.headers.get("CF-IPLatitude")
-    cf_lon = None if has_valid_vercel_geo else request.headers.get("CF-IPLongitude")
+    cf_country = None if has_valid_upstream_geo else request.headers.get("CF-IPCountry")
+    x_country = raw_upstream_country if has_valid_upstream_geo else None
+    cf_city = None if has_valid_upstream_geo else request.headers.get("CF-IPCity")
+    cf_lat = None if has_valid_upstream_geo else request.headers.get("CF-IPLatitude")
+    cf_lon = None if has_valid_upstream_geo else request.headers.get("CF-IPLongitude")
     x_city = request.headers.get("X-Vercel-IP-City") or request.headers.get("X-Geo-City")
     x_lat = request.headers.get("X-Vercel-IP-Latitude") or request.headers.get("X-Geo-Lat")
     x_lon = request.headers.get("X-Vercel-IP-Longitude") or request.headers.get("X-Geo-Lon")

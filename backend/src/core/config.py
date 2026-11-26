@@ -94,7 +94,13 @@ class Settings(BaseSettings):
         default_factory=lambda: ["http://127.0.0.1:3000", "http://localhost:3000"]
     )
     TRUSTED_PROXIES: list[str] = Field(
-        default_factory=lambda: ["127.0.0.1/32", "::1/128"]
+        default_factory=lambda: [
+            "127.0.0.1/32",
+            "::1/128",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ]
     )
     CUSTOM_DOMAIN_CNAME_TARGET: str = "cname.snippulse.local"
     MAX_CUSTOM_DOMAINS_PER_USER: int = Field(default=10, ge=1, le=100)

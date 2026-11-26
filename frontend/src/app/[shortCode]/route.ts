@@ -53,13 +53,65 @@ export async function GET(
     if (val) forwardHeaders.set(key, val)
   }
 
-  const rawVercelCity = request.headers.get('x-vercel-ip-city')
-  if (rawVercelCity) {
+  // 1. Geolocation resolution: prioritize request.geo (Vercel Edge/Serverless) then headers
+  const geoCountry =
+    request.geo?.country ||
+    request.headers.get('x-vercel-ip-country') ||
+    request.headers.get('x-country-code') ||
+    request.headers.get('cf-ipcountry')
+
+  if (geoCountry) {
+    forwardHeaders.set('x-vercel-ip-country', geoCountry)
+    forwardHeaders.set('x-country-code', geoCountry)
+  }
+
+  const rawCity =
+    request.geo?.city ||
+    request.headers.get('x-vercel-ip-city') ||
+    request.headers.get('cf-ipcity') ||
+    request.headers.get('x-geo-city')
+
+  if (rawCity) {
     try {
-      forwardHeaders.set('x-vercel-ip-city', decodeURIComponent(rawVercelCity))
+      forwardHeaders.set('x-vercel-ip-city', decodeURIComponent(rawCity))
     } catch {
-      forwardHeaders.set('x-vercel-ip-city', rawVercelCity)
+      forwardHeaders.set('x-vercel-ip-city', rawCity)
     }
+  }
+
+  const geoLat =
+    request.geo?.latitude ||
+    request.headers.get('x-vercel-ip-latitude') ||
+    request.headers.get('cf-iplatitude') ||
+    request.headers.get('x-geo-lat')
+
+  if (geoLat) {
+    forwardHeaders.set('x-vercel-ip-latitude', geoLat)
+  }
+
+  const geoLon =
+    request.geo?.longitude ||
+    request.headers.get('x-vercel-ip-longitude') ||
+    request.headers.get('cf-iplongitude') ||
+    request.headers.get('x-geo-lon')
+
+  if (geoLon) {
+    forwardHeaders.set('x-vercel-ip-longitude', geoLon)
+  }
+
+  // 2. Client IP resolution: prioritize request.ip then forwarded headers
+  const clientIp =
+    request.ip ||
+    request.headers.get('x-forwarded-for')?.split(',')[0].trim() ||
+    request.headers.get('x-real-ip')
+
+  if (clientIp) {
+    forwardHeaders.set('x-real-ip', clientIp)
+    const existingFwd = request.headers.get('x-forwarded-for')
+    forwardHeaders.set(
+      'x-forwarded-for',
+      existingFwd ? `${clientIp}, ${existingFwd}` : clientIp
+    )
   }
 
   const reqHost =

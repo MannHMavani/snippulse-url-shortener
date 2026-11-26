@@ -124,6 +124,26 @@ export function middleware(request: NextRequest) {
   const requestHeaders = new Headers(request.headers)
   requestHeaders.set('x-nonce', nonce)
 
+  // Propagate Vercel edge geolocation and client IP to downstream route handlers
+  if (request.geo?.country) {
+    requestHeaders.set('x-vercel-ip-country', request.geo.country)
+    requestHeaders.set('x-country-code', request.geo.country)
+  }
+  if (request.geo?.city) {
+    requestHeaders.set('x-vercel-ip-city', request.geo.city)
+  }
+  if (request.geo?.latitude) {
+    requestHeaders.set('x-vercel-ip-latitude', request.geo.latitude)
+  }
+  if (request.geo?.longitude) {
+    requestHeaders.set('x-vercel-ip-longitude', request.geo.longitude)
+  }
+  if (request.ip) {
+    requestHeaders.set('x-real-ip', request.ip)
+    const existingFwd = requestHeaders.get('x-forwarded-for')
+    requestHeaders.set('x-forwarded-for', existingFwd ? `${request.ip}, ${existingFwd}` : request.ip)
+  }
+
   const response = NextResponse.next({
     request: {
       headers: requestHeaders
