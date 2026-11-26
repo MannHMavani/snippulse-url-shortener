@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: snippulse-api
+    runtime: docker
+    plan: free
+    branch: develop
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: ALLOW_OPENAPI
+        value: "false"
+      - key: COOKIE_SECURE
+        value: "true"
+      - key: COOKIE_PREFIX
+        value: __Host-
+      - key: COOKIE_SAMESITE
+        value: lax
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: IP_HASH_SECRET
+        generateValue: true
+      - key: FRONTEND_URL
+        sync: false
+      - key: SHORT_BASE_URL
+        sync: false
+      - key: CORS_ORIGINS
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_REDIRECT_URI
+        sync: false
