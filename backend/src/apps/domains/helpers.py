@@ -53,7 +53,11 @@ def is_primary_host(host: str | None) -> bool:
         except ValueError:
             continue
 
-    return cleaned in primary_hosts
+    if cleaned in primary_hosts:
+        return True
+    if cleaned.endswith((".vercel.app", ".onrender.com")):
+        return True
+    return False
 
 
 async def default_doh_lookup(name: str, qtype: str) -> list[str]:

@@ -13,6 +13,14 @@ const PRIMARY_HOSTS = new Set([
   '127.0.0.1',
   '::1',
   'testserver',
+  'snippulse-url-shortener.vercel.app',
+  ...(process.env.VERCEL_URL ? [process.env.VERCEL_URL.trim().toLowerCase()] : []),
+  ...(process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? [process.env.VERCEL_PROJECT_PRODUCTION_URL.trim().toLowerCase()]
+    : []),
+  ...(process.env.VERCEL_BRANCH_URL
+    ? [process.env.VERCEL_BRANCH_URL.trim().toLowerCase()]
+    : []),
   ...(process.env.NEXT_PUBLIC_PRIMARY_HOSTS
     ? process.env.NEXT_PUBLIC_PRIMARY_HOSTS.split(',').map(h => h.trim().toLowerCase())
     : [])
@@ -30,7 +38,9 @@ function extractRequestHost(request: NextRequest): string {
 
 function isCustomDomain(request: NextRequest): boolean {
   const host = extractRequestHost(request)
-  return Boolean(host && !PRIMARY_HOSTS.has(host))
+  if (!host || PRIMARY_HOSTS.has(host)) return false
+  if (host.endsWith('.vercel.app') || host.endsWith('.onrender.com')) return false
+  return true
 }
 
 function generateNonce(): string {
