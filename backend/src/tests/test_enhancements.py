@@ -467,3 +467,21 @@ async def test_bulk_link_actions_pause_resume_delete_and_idor(
     assert deleted.status_code == 200
     assert deleted.json()["data"]["updated_count"] == 1
     assert (await client.get(f"/api/v1/links/{a1_id}")).status_code == 404
+
+
+def test_normalize_asyncpg_url_for_neon() -> None:
+    from core.database import normalize_asyncpg_url
+
+    neon_url = (
+        "postgresql://neondb_owner:secret@ep-calm-123.us-east-2.aws.neon.tech/"
+        "neondb?sslmode=require&channel_binding=require"
+    )
+    clean_url, connect_args = normalize_asyncpg_url(neon_url)
+    assert clean_url == (
+        "postgresql+asyncpg://neondb_owner:secret@ep-calm-123.us-east-2.aws.neon.tech/neondb"
+    )
+    assert connect_args == {"ssl": "require"}
+
+    sqlite_url, sqlite_args = normalize_asyncpg_url("sqlite+aiosqlite:///:memory:")
+    assert sqlite_url == "sqlite+aiosqlite:///:memory:"
+    assert sqlite_args == {}

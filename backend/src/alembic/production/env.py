@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
 from core.config import settings
+from core.database import normalize_asyncpg_url
 from core.models import Base  # noqa: F401 - ensures all ORM models are registered
 
 config = context.config
@@ -51,12 +52,14 @@ def do_run_migrations(connection: Connection) -> None:
 async def run_async_migrations() -> None:
     """Create async engine and run migrations."""
     section = config.get_section(config.config_ini_section, {})
-    section["sqlalchemy.url"] = _get_migration_url()
+    clean_url, connect_args = normalize_asyncpg_url(_get_migration_url())
+    section["sqlalchemy.url"] = clean_url
 
     connectable = async_engine_from_config(
         section,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=connect_args,
     )
 
     async with connectable.connect() as connection:

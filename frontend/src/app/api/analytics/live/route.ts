@@ -2,6 +2,7 @@ import { NextRequest } from 'next/server'
 
 export const dynamic = 'force-dynamic'
 export const runtime = 'nodejs'
+export const maxDuration = 60
 
 export async function GET(request: NextRequest) {
   const backendBase = (process.env.BACKEND_INTERNAL_URL || 'http://127.0.0.1:8000').replace(

@@ -1,6 +1,8 @@
 """Async SQLAlchemy 2.0 engine, session factory, and FastAPI DB dependency."""
 
 from collections.abc import AsyncGenerator
+from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -22,6 +24,40 @@ _async_engine: AsyncEngine | None = None
 _async_session_factory: async_sessionmaker[AsyncSession] | None = None
 
 
+def normalize_asyncpg_url(raw_url: str) -> tuple[str, dict[str, Any]]:
+    """Normalize PostgreSQL URLs (e.g. Neon) for SQLAlchemy + asyncpg SSL compatibility."""
+    url = raw_url.strip()
+    if url.startswith("postgres://"):
+        url = "postgresql+asyncpg://" + url[len("postgres://") :]
+    elif url.startswith("postgresql://"):
+        url = "postgresql+asyncpg://" + url[len("postgresql://") :]
+
+    if not url.startswith("postgresql+asyncpg://"):
+        return url, {}
+
+    parsed = urlsplit(url)
+    query_items = parse_qsl(parsed.query, keep_blank_values=True)
+    connect_args: dict[str, Any] = {}
+    filtered_query: list[tuple[str, str]] = []
+
+    for key, val in query_items:
+        lower_key = key.lower()
+        if lower_key == "sslmode":
+            if val.lower() in {"require", "verify-ca", "verify-full"}:
+                connect_args["ssl"] = "require"
+            elif val.lower() == "disable":
+                connect_args["ssl"] = False
+        elif lower_key == "channel_binding":
+            continue
+        else:
+            filtered_query.append((key, val))
+
+    clean_url = urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urlencode(filtered_query), parsed.fragment)
+    )
+    return clean_url, connect_args
+
+
 def init_db_pool(database_url: str | None = None) -> async_sessionmaker[AsyncSession]:
     """Initialize async database engine and session factory.
 
@@ -33,12 +69,13 @@ def init_db_pool(database_url: str | None = None) -> async_sessionmaker[AsyncSes
     if _async_session_factory is not None:
         return _async_session_factory
 
-    target_url = (database_url or settings.DATABASE_URL).strip()
-    if not target_url:
+    raw_url = (database_url or settings.DATABASE_URL).strip()
+    if not raw_url:
         raise RuntimeError(
             "DATABASE_URL is not configured. Set DATABASE_URL in environment or .env."
         )
 
+    target_url, connect_args = normalize_asyncpg_url(raw_url)
     engine_kwargs: dict[str, object] = {
         "echo": False,
         "pool_pre_ping": True,
@@ -51,6 +88,8 @@ def init_db_pool(database_url: str | None = None) -> async_sessionmaker[AsyncSes
                 "pool_recycle": 1800,
             }
         )
+    if connect_args:
+        engine_kwargs["connect_args"] = connect_args
 
     _async_engine = create_async_engine(target_url, **engine_kwargs)
     _async_session_factory = async_sessionmaker(
