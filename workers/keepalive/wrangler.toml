@@ -1,0 +1,9 @@
+name = "snippulse-keepalive"
+main = "src/index.ts"
+compatibility_date = "2026-11-01"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[vars]
+HEALTH_URL = "https://snippulse-url-shortener.onrender.com/api/v1/health"

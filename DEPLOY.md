@@ -78,3 +78,17 @@ Run once from your laptop against the Neon database URL:
 cd backend
 DATABASE_URL="<your-neon-connection-string>" PYTHONPATH=src .venv/bin/python scripts/promote_admin.py you@example.com
 ```
+
+---
+
+## Optional: 5-Minute Keep-Alive Cron on Cloudflare Workers (Free)
+
+To keep the Render Free Web Service warm 24/7 (`*/5 * * * *`, 288 invocations/day out of 100,000 free/day):
+
+```bash
+cd workers/keepalive
+npx wrangler login
+npx wrangler deploy
+```
+
+You can also connect `mannmavani1/snippulse-url-shortener` directly in **Cloudflare Dashboard -> Workers & Pages -> Create -> Import a repository** with root directory `workers/keepalive`.
