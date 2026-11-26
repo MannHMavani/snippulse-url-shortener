@@ -3,14 +3,16 @@ FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PYTHONPATH=/app/src
+    PYTHONPATH=/app/src \
+    PATH="/opt/venv/bin:$PATH"
 
 WORKDIR /app
 
-RUN groupadd --system appgroup && useradd --system --gid appgroup appuser
+RUN groupadd --system appgroup && useradd --system --gid appgroup appuser \
+    && python -m venv /opt/venv
 
 COPY pyproject.toml ./
-RUN pip install --upgrade pip && pip install .
+RUN /opt/venv/bin/pip install --upgrade pip && /opt/venv/bin/pip install .
 
 COPY alembic.ini alembic.prod.ini main.py entrypoint.sh ./
 COPY src ./src
