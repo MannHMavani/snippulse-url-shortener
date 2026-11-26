@@ -1,0 +1,1 @@
+"""Domain feature applications package."""

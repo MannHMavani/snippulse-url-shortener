@@ -1,0 +1,251 @@
+"""FastAPI routes for link CRUD, claiming, CSV export, QR Studio, abuse, and redirects."""
+
+from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request, Response
+from fastapi.responses import RedirectResponse
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from apps.links.schemas import (
+    AbuseReportRequest,
+    BulkLinksRequest,
+    ClaimLinksRequest,
+    CreateLinkRequest,
+    LinkStatusFilter,
+    QrEccLevel,
+    QrFormat,
+    UpdateLinkRequest,
+)
+from apps.links.services import (
+    bulk_update_user_links,
+    claim_anonymous_links,
+    create_short_link,
+    delete_user_link,
+    export_user_links_csv,
+    get_owned_link_qr,
+    get_public_link_qr,
+    get_user_link,
+    list_user_links,
+    resolve_and_redirect,
+    submit_abuse_report,
+    update_user_link,
+)
+from core.config import settings
+from core.database import get_async_db, get_async_session_factory
+from core.dependencies.auth import (
+    get_optional_user,
+    require_csrf,
+    require_csrf_unless_api_key,
+    require_user_or_api_key,
+)
+from core.dependencies.rate_limit import rate_limit_create, rate_limit_redirect
+from core.helpers.base import extract_client_ip
+from core.models import User
+from core.redis import get_redis
+from core.response import APIResponse
+
+router = APIRouter(prefix="/links", tags=["Links"])
+redirect_router = APIRouter(tags=["Redirect"])
+
+
+@router.post(
+    "",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(rate_limit_create()), Depends(require_csrf_unless_api_key)],
+)
+async def create_link(
+    payload: CreateLinkRequest,
+    request: Request,
+    current_user: User | None = Depends(get_optional_user),
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+) -> APIResponse:
+    """Create a short link anonymously, via session cookie, or via scoped API key."""
+    return await create_short_link(
+        db,
+        redis_client,
+        payload,
+        current_user,
+        extract_client_ip(request),
+    )
+
+
+@router.get("", include_in_schema=settings.openapi_enabled)
+async def list_links(
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=1_000_000),
+    search: str | None = Query(default=None, max_length=200),
+    status: LinkStatusFilter = Query(default="all"),
+    current_user: User = Depends(require_user_or_api_key("links:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> APIResponse:
+    """List owned short links with search and status filters."""
+    return await list_user_links(
+        db,
+        current_user.id,
+        limit=limit,
+        offset=offset,
+        search=search,
+        status_filter=status,
+    )
+
+
+@router.get("/export", include_in_schema=settings.openapi_enabled)
+async def export_links(
+    current_user: User = Depends(require_user_or_api_key("links:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> Response:
+    """Export all owned short links as formula-injection-safe CSV."""
+    return await export_user_links_csv(db, current_user.id)
+
+
+@router.post(
+    "/claim",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(require_csrf_unless_api_key)],
+)
+async def claim_links(
+    payload: ClaimLinksRequest,
+    current_user: User = Depends(require_user_or_api_key("links:write")),
+    db: AsyncSession = Depends(get_async_db),
+) -> APIResponse:
+    """Claim anonymous short links into the authenticated account using claim tokens."""
+    return await claim_anonymous_links(db, current_user.id, payload)
+
+
+@router.post(
+    "/bulk",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(require_csrf_unless_api_key)],
+)
+async def bulk_update_links(
+    payload: BulkLinksRequest,
+    current_user: User = Depends(require_user_or_api_key("links:write")),
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+) -> APIResponse:
+    """Bulk pause, resume, or soft-delete owned short links and invalidate Redis caches."""
+    return await bulk_update_user_links(db, redis_client, current_user.id, payload)
+
+
+@router.post(
+    "/report",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(rate_limit_create()), Depends(require_csrf)],
+)
+async def report_abuse(
+    payload: AbuseReportRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+) -> APIResponse:
+    """Submit a public abuse/phishing report for a short code."""
+    return await submit_abuse_report(db, payload, extract_client_ip(request))
+
+
+@router.get("/qr/{short_code}", include_in_schema=settings.openapi_enabled)
+async def public_qr(
+    short_code: str,
+    format: QrFormat = Query(default="png"),
+    size: int = Query(default=10, ge=4, le=20),
+    fg: str = Query(default="#0F172A"),
+    bg: str = Query(default="#FFFFFF"),
+    ecc: QrEccLevel = Query(default="M"),
+    db: AsyncSession = Depends(get_async_db),
+) -> Response:
+    """Download customized QR code (PNG or SVG) for an active public short code."""
+    return await get_public_link_qr(
+        db,
+        short_code,
+        format,
+        size=size,
+        fg_color=fg,
+        bg_color=bg,
+        ecc=ecc,
+    )
+
+
+@router.get("/{link_id}", include_in_schema=settings.openapi_enabled)
+async def get_link(
+    link_id: int = Path(ge=1, le=9_223_372_036_854_775_807),
+    current_user: User = Depends(require_user_or_api_key("links:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> APIResponse:
+    """Fetch details of an owned short link."""
+    return await get_user_link(db, link_id, current_user.id)
+
+
+@router.patch(
+    "/{link_id}",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(require_csrf_unless_api_key)],
+)
+async def update_link(
+    link_id: int = Path(ge=1, le=9_223_372_036_854_775_807),
+    payload: UpdateLinkRequest = ...,
+    current_user: User = Depends(require_user_or_api_key("links:write")),
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+) -> APIResponse:
+    """Edit an owned short link and invalidate Redis cache."""
+    return await update_user_link(db, redis_client, link_id, current_user.id, payload)
+
+
+@router.delete(
+    "/{link_id}",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(require_csrf_unless_api_key)],
+)
+async def delete_link(
+    link_id: int = Path(ge=1, le=9_223_372_036_854_775_807),
+    current_user: User = Depends(require_user_or_api_key("links:write")),
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+) -> APIResponse:
+    """Soft-delete an owned short link and invalidate Redis cache."""
+    return await delete_user_link(db, redis_client, link_id, current_user.id)
+
+
+@router.get("/{link_id}/qr", include_in_schema=settings.openapi_enabled)
+async def owned_qr(
+    link_id: int = Path(ge=1, le=9_223_372_036_854_775_807),
+    format: QrFormat = Query(default="png"),
+    size: int = Query(default=10, ge=4, le=20),
+    fg: str = Query(default="#0F172A"),
+    bg: str = Query(default="#FFFFFF"),
+    ecc: QrEccLevel = Query(default="M"),
+    current_user: User = Depends(require_user_or_api_key("links:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> Response:
+    """Download customized QR code (PNG or SVG) for an owned link."""
+    return await get_owned_link_qr(
+        db,
+        link_id,
+        current_user.id,
+        format,
+        size=size,
+        fg_color=fg,
+        bg_color=bg,
+        ecc=ecc,
+    )
+
+
+@redirect_router.get(
+    "/{short_code}",
+    include_in_schema=False,
+    dependencies=[Depends(rate_limit_redirect())],
+)
+async def redirect_short_code(
+    short_code: str,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+    session_factory: async_sessionmaker[AsyncSession] = Depends(get_async_session_factory),
+) -> RedirectResponse:
+    """Resolve short code and return 302 temporary redirect."""
+    return await resolve_and_redirect(
+        short_code,
+        request,
+        background_tasks,
+        db,
+        redis_client,
+        session_factory,
+    )

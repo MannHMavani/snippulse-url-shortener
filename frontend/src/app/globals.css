@@ -1,0 +1,104 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg-canvas: #faf9f6;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f4f1ea;
+  --text-ink: #141413;
+  --text-muted: #57534e;
+  --border-hairline: #e4e1da;
+  --accent-text: #4f46e5;
+  --accent-soft-bg: rgba(238, 242, 255, 0.85);
+  --accent-soft-border: #c7d2fe;
+  --badge-indigo-bg: #eef2ff;
+  --badge-indigo-fg: #4f46e5;
+  --badge-sky-bg: #f0f9ff;
+  --badge-sky-fg: #0284c7;
+  --badge-emerald-bg: #ecfdf5;
+  --badge-emerald-fg: #059669;
+  --badge-amber-bg: #fffbeb;
+  --badge-amber-fg: #d97706;
+  --badge-rose-bg: #fff1f2;
+  --badge-rose-fg: #e11d48;
+  --badge-orange-bg: #fff7ed;
+  --badge-orange-fg: #ea580c;
+  --badge-neutral-bg: #f4f1ea;
+  --badge-neutral-fg: #57534e;
+}
+
+html.dark {
+  --bg-canvas: #111110;
+  --bg-surface: #191917;
+  --bg-subtle: #201f1d;
+  --text-ink: #f4f3ee;
+  --text-muted: #a8a29e;
+  --border-hairline: #2c2b28;
+  --accent-text: #818cf8;
+  --accent-soft-bg: rgba(49, 46, 129, 0.25);
+  --accent-soft-border: rgba(129, 140, 248, 0.35);
+  --badge-indigo-bg: rgba(79, 70, 229, 0.18);
+  --badge-indigo-fg: #a5b4fc;
+  --badge-sky-bg: rgba(2, 132, 199, 0.18);
+  --badge-sky-fg: #7dd3fc;
+  --badge-emerald-bg: rgba(5, 150, 105, 0.18);
+  --badge-emerald-fg: #6ee7b7;
+  --badge-amber-bg: rgba(217, 119, 6, 0.18);
+  --badge-amber-fg: #fcd34d;
+  --badge-rose-bg: rgba(225, 29, 72, 0.18);
+  --badge-rose-fg: #fda4af;
+  --badge-orange-bg: rgba(234, 88, 12, 0.18);
+  --badge-orange-fg: #fdba74;
+  --badge-neutral-bg: #242320;
+  --badge-neutral-fg: #d6d3cd;
+}
+
+html,
+body {
+  padding: 0;
+  margin: 0;
+  font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background-color: var(--bg-canvas);
+  color: var(--text-ink);
+  transition: background-color 180ms ease, color 180ms ease;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+.editorial-serif {
+  font-family: Georgia, Cambria, 'Times New Roman', Times, serif;
+}
+
+@keyframes snippulse-beacon-pulse {
+  0% {
+    transform: scale(0.75);
+    opacity: 0.9;
+  }
+  100% {
+    transform: scale(3.1);
+    opacity: 0;
+  }
+}
+
+@keyframes snippulse-live-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+
+.snippulse-beacon-ring {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: snippulse-beacon-pulse 1.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.snippulse-live-dot {
+  animation: snippulse-live-dot 1.6s ease-in-out infinite;
+}

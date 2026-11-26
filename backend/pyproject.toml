@@ -1,0 +1,54 @@
+[project]
+name = "url-shortener-backend"
+version = "0.1.0"
+description = "FastAPI + SQLAlchemy 2.0 + Redis URL Shortener API"
+requires-python = ">=3.12"
+dependencies = [
+    "alembic>=1.14.0",
+    "asyncpg>=0.30.0",
+    "email-validator>=2.2.0",
+    "fastapi>=0.115.6",
+    "geoip2>=4.8.0",
+    "httpx>=0.28.1",
+    "pwdlib[argon2]>=0.2.1",
+    "pydantic>=2.10.4",
+    "pydantic-settings>=2.7.1",
+    "pyjwt>=2.10.1",
+    "python-multipart>=0.0.20",
+    "qrcode[pil]>=8.0",
+    "redis>=5.2.1",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "user-agents>=2.2.0",
+    "uvicorn[standard]>=0.34.0",
+]
+
+[dependency-groups]
+dev = [
+    "aiosqlite>=0.20.0",
+    "pytest>=8.3.4",
+    "pytest-asyncio>=0.25.2",
+    "ruff>=0.8.6",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["src/tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S"]
+ignore = [
+    "B008",  # FastAPI Depends() in function signatures
+    "S101",  # assert allowed in tests (per-file-ignores also covers tests)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"src/tests/**/*.py" = ["S101", "S105", "S106", "S108"]
+"src/alembic/**/*.py" = ["E501"]
+"src/core/constants/messages/**/*.py" = ["S105"]

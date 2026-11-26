@@ -1,0 +1,10 @@
+"""Link management success messages."""
+
+MESSAGE_SUCCESS_LINK_CREATED = "Short link created successfully."
+MESSAGE_SUCCESS_LINKS_FETCHED = "Links fetched successfully."
+MESSAGE_SUCCESS_LINK_FETCHED = "Link details fetched successfully."
+MESSAGE_SUCCESS_LINK_UPDATED = "Short link updated successfully."
+MESSAGE_SUCCESS_LINK_DELETED = "Short link deleted successfully."
+MESSAGE_SUCCESS_LINKS_CLAIMED = "Short links claimed to your account."
+MESSAGE_SUCCESS_LINKS_BULK_UPDATED = "Selected links updated successfully."
+MESSAGE_SUCCESS_ABUSE_REPORTED = "Thank you. Your abuse report has been recorded for review."
