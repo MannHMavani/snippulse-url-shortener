@@ -1,18 +1,24 @@
-"""Stateless helpers for URL formatting, caching, and customizable QR code generation."""
+"""Stateless helpers for URL formatting, caching, bot detection, and customizable QR generation."""
 
+import base64
+import html
 import io
 import re
 from datetime import datetime
 from typing import Literal
 
 import qrcode
+from PIL import Image, ImageDraw
 from qrcode.image.svg import SvgPathImage
+from user_agents import parse as parse_ua
 
-from apps.links.schemas import QrEccLevel, ShortUrlResponse
+from apps.links.schemas import QrEccLevel, QrPresetLogo, ShortUrlResponse
 from core.config import settings
 from core.constants.messages.validation_errors.links import (
     MESSAGE_ERROR_QR_COLOR,
     MESSAGE_ERROR_QR_FORMAT,
+    MESSAGE_ERROR_QR_LOGO_INVALID,
+    MESSAGE_ERROR_QR_LOGO_TOO_LARGE,
 )
 from core.helpers.base import ensure_utc, utc_now
 from core.models import ShortUrl
@@ -28,12 +34,39 @@ _ECC_MAP = {
     "H": qrcode.constants.ERROR_CORRECT_H,
 }
 
+_KNOWN_BOT_FRAGMENTS = (
+    "whatsapp",
+    "slackbot",
+    "discordbot",
+    "twitterbot",
+    "facebookexternalhit",
+    "facebot",
+    "linkedinbot",
+    "telegrambot",
+    "applebot",
+    "skypeuripreview",
+    "pinterestbot",
+    "redditbot",
+    "snapchat",
+    "viber",
+    "line/",
+)
 
-def build_short_url(short_code: str, custom_domain: str | None = None) -> str:
+
+def build_short_url(
+    short_code: str,
+    custom_domain: str | None = None,
+    source_param: bool = False,
+) -> str:
     """Build full public short URL from configured SHORT_BASE_URL or custom domain."""
-    if custom_domain:
-        return f"https://{custom_domain.strip().lower().rstrip('/')}/{short_code}"
-    return f"{settings.SHORT_BASE_URL.rstrip('/')}/{short_code}"
+    base = (
+        f"https://{custom_domain.strip().lower().rstrip('/')}/{short_code}"
+        if custom_domain
+        else f"{settings.SHORT_BASE_URL.rstrip('/')}/{short_code}"
+    )
+    if source_param:
+        return f"{base}?s=qr"
+    return base
 
 
 def link_cache_key(short_code: str, domain_id: int | None = None) -> str:
@@ -77,11 +110,70 @@ def serialize_short_url(link: ShortUrl, domain_name: str | None = None) -> Short
         activates_at=link.activates_at,
         expires_at=link.expires_at,
         max_clicks=link.max_clicks,
+        has_password=bool(link.password_hash),
+        is_one_time=bool(link.is_one_time),
+        og_title=link.og_title,
+        og_description=link.og_description,
+        og_image_url=link.og_image_url,
         click_count=link.click_count,
         last_clicked_at=link.last_clicked_at,
         created_at=link.created_at,
         updated_at=link.updated_at,
     )
+
+
+def is_social_preview_bot(user_agent: str | None) -> bool:
+    """Return True if User-Agent matches known social preview bots or link unfurlers."""
+    if not user_agent:
+        return False
+    ua_lower = user_agent.lower()
+    if any(frag in ua_lower for frag in _KNOWN_BOT_FRAGMENTS):
+        return True
+    try:
+        parsed = parse_ua(user_agent[:512])
+        return parsed.is_bot
+    except Exception:
+        return False
+
+
+def render_og_html_response(
+    title: str | None,
+    description: str | None,
+    image_url: str | None,
+    short_url: str,
+) -> tuple[str, str]:
+    """Render hardened HTML document with Open Graph & Twitter meta tags for crawlers."""
+    safe_title = html.escape(title or "SnipPulse Short Link")
+    safe_desc = html.escape(description or "A secure shortened link powered by SnipPulse.")
+    safe_url = html.escape(short_url)
+    img_tags = ""
+    if image_url:
+        escaped_img = html.escape(image_url)
+        img_tags = (
+            f'<meta property="og:image" content="{escaped_img}" />\n'
+            f'  <meta name="twitter:image" content="{escaped_img}" />\n'
+        )
+
+    doc = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>{safe_title}</title>
+  <meta name="description" content="{safe_desc}" />
+  <meta property="og:type" content="website" />
+  <meta property="og:url" content="{safe_url}" />
+  <meta property="og:title" content="{safe_title}" />
+  <meta property="og:description" content="{safe_desc}" />
+  {img_tags}  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="{safe_title}" />
+  <meta name="twitter:description" content="{safe_desc}" />
+</head>
+<body>
+  <h1>{safe_title}</h1>
+  <p>{safe_desc}</p>
+</body>
+</html>"""
+    return doc, "text/html; charset=utf-8"
 
 
 def _validate_hex_color(raw: str) -> str:
@@ -91,24 +183,150 @@ def _validate_hex_color(raw: str) -> str:
     return cleaned.upper()
 
 
+def _draw_preset_badge(
+    preset: QrPresetLogo,
+    badge_size: int,
+    fg_color: str,
+    bg_color: str,
+) -> Image.Image:
+    """Render a clean centered preset icon on an RGBA surface."""
+    badge = Image.new("RGBA", (badge_size, badge_size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(badge)
+    pad = int(badge_size * 0.08)
+    draw.rounded_rectangle(
+        [(0, 0), (badge_size - 1, badge_size - 1)],
+        radius=int(badge_size * 0.25),
+        fill=bg_color,
+    )
+
+    inner = badge_size - (2 * pad)
+    if preset == "snippulse":
+        # Rounded emblem with 'S'
+        cx, cy = badge_size / 2, badge_size / 2
+        r = inner * 0.45
+        draw.ellipse([(cx - r, cy - r), (cx + r, cy + r)], fill=fg_color)
+        draw.rectangle(
+            [(cx - r * 0.5, cy - r * 0.15), (cx + r * 0.5, cy + r * 0.15)],
+            fill=bg_color,
+        )
+    elif preset == "sparkles":
+        cx, cy = badge_size / 2, badge_size / 2
+        r = inner * 0.42
+        pts = [
+            (cx, cy - r),
+            (cx + r * 0.3, cy - r * 0.3),
+            (cx + r, cy),
+            (cx + r * 0.3, cy + r * 0.3),
+            (cx, cy + r),
+            (cx - r * 0.3, cy + r * 0.3),
+            (cx - r, cy),
+            (cx - r * 0.3, cy - r * 0.3),
+        ]
+        draw.polygon(pts, fill=fg_color)
+    elif preset == "shopping_bag":
+        x0, y0 = pad + inner * 0.2, pad + inner * 0.28
+        x1, y1 = pad + inner * 0.8, pad + inner * 0.82
+        draw.rounded_rectangle([(x0, y0), (x1, y1)], radius=4, fill=fg_color)
+        handle_x0, handle_x1 = pad + inner * 0.32, pad + inner * 0.68
+        draw.arc(
+            [(handle_x0, pad + inner * 0.12), (handle_x1, pad + inner * 0.42)],
+            start=180,
+            end=0,
+            fill=fg_color,
+            width=max(2, int(inner * 0.08)),
+        )
+    elif preset == "shield":
+        cx, cy = badge_size / 2, pad + inner * 0.15
+        w, h = inner * 0.7, inner * 0.75
+        pts = [
+            (cx - w / 2, cy),
+            (cx + w / 2, cy),
+            (cx + w / 2, cy + h * 0.45),
+            (cx, cy + h),
+            (cx - w / 2, cy + h * 0.45),
+        ]
+        draw.polygon(pts, fill=fg_color)
+
+    return badge
+
+
+def _composite_center_logo(
+    qr_img: Image.Image,
+    logo_img: Image.Image,
+    bg_color: str,
+) -> Image.Image:
+    """Center and composite a logo over a padded badge on the QR code."""
+    qr_rgba = qr_img.convert("RGBA")
+    w, h = qr_rgba.size
+    badge_dim = int(min(w, h) * 0.26)
+    pad = int(badge_dim * 0.12)
+
+    badge = Image.new("RGBA", (badge_dim, badge_dim), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(badge)
+    draw.rounded_rectangle(
+        [(0, 0), (badge_dim - 1, badge_dim - 1)],
+        radius=int(badge_dim * 0.22),
+        fill=bg_color,
+    )
+
+    logo_dim = badge_dim - (2 * pad)
+    resized_logo = logo_img.convert("RGBA").resize(
+        (logo_dim, logo_dim), Image.Resampling.LANCZOS
+    )
+    badge.paste(resized_logo, (pad, pad), mask=resized_logo)
+
+    pos_x = (w - badge_dim) // 2
+    pos_y = (h - badge_dim) // 2
+    qr_rgba.paste(badge, (pos_x, pos_y), mask=badge)
+    return qr_rgba
+
+
 def generate_qr_bytes(
     short_code: str,
     fmt: Literal["png", "svg"],
     *,
     box_size: int = 10,
+    size: int | None = None,
     fg_color: str = "#0F172A",
     bg_color: str = "#FFFFFF",
     ecc: QrEccLevel = "M",
     custom_domain: str | None = None,
+    source_tracked: bool = True,
+    preset_logo: QrPresetLogo = "none",
+    logo_bytes: bytes | None = None,
 ) -> tuple[bytes, str, str]:
-    """Generate customized PNG or sanitized vector SVG QR code bytes for a short URL."""
+    """Generate customized PNG or vector SVG QR code bytes with optional center logo."""
+    if size is not None:
+        box_size = size
     safe_fg = _validate_hex_color(fg_color)
     safe_bg = _validate_hex_color(bg_color)
     bounded_size = max(4, min(box_size, 20))
-    ecc_level = _ECC_MAP.get(ecc, qrcode.constants.ERROR_CORRECT_M)
 
-    target_url = build_short_url(short_code, custom_domain=custom_domain)
+    has_logo = preset_logo != "none" or (logo_bytes is not None and len(logo_bytes) > 0)
+    effective_ecc = "H" if has_logo else ecc
+    ecc_level = _ECC_MAP.get(effective_ecc, qrcode.constants.ERROR_CORRECT_M)
+
+    target_url = build_short_url(
+        short_code, custom_domain=custom_domain, source_param=source_tracked
+    )
     safe_code = _SAFE_FILENAME_CHARS.sub("", short_code) or "link"
+
+    # Validate uploaded logo if present
+    custom_img: Image.Image | None = None
+    if logo_bytes:
+        if len(logo_bytes) > 512 * 1024:
+            raise APIBadRequest(MESSAGE_ERROR_QR_LOGO_TOO_LARGE, error_code="QR_LOGO_TOO_LARGE")
+        try:
+            custom_img = Image.open(io.BytesIO(logo_bytes))
+            if custom_img.format not in ("PNG", "JPEG", "WEBP"):
+                raise APIBadRequest(MESSAGE_ERROR_QR_LOGO_INVALID, error_code="INVALID_QR_LOGO")
+            custom_img.load()
+        except APIBadRequest:
+            raise
+        except Exception as exc:
+            raise APIBadRequest(
+                MESSAGE_ERROR_QR_LOGO_INVALID, error_code="INVALID_QR_LOGO"
+            ) from exc
 
     if fmt == "png":
         qr = qrcode.QRCode(
@@ -120,6 +338,14 @@ def generate_qr_bytes(
         qr.add_data(target_url)
         qr.make(fit=True)
         img = qr.make_image(fill_color=safe_fg, back_color=safe_bg)
+
+        if custom_img:
+            img = _composite_center_logo(img, custom_img, safe_bg)
+        elif preset_logo != "none":
+            badge_dim = int(min(img.size) * 0.26)
+            preset_badge = _draw_preset_badge(preset_logo, badge_dim, safe_fg, safe_bg)
+            img = _composite_center_logo(img, preset_badge, safe_bg)
+
         buf = io.BytesIO()
         img.save(buf, format="PNG")
         return buf.getvalue(), "image/png", f"qr-{safe_code}.png"
@@ -136,12 +362,45 @@ def generate_qr_bytes(
         qr.make(fit=True)
         img = qr.make_image()
         raw_svg = img.to_string().decode("utf-8")
-        # Inject strictly validated 6-digit hex colors into generated QR SVG.
+
         styled_svg = raw_svg.replace(
             "<path ",
             f'<rect width="100%" height="100%" fill="{safe_bg}"/><path fill="{safe_fg}" ',
             1,
         )
+
+        if has_logo:
+            badge_img: Image.Image | None = None
+            if custom_img:
+                badge_img = custom_img
+            elif preset_logo != "none":
+                badge_img = _draw_preset_badge(preset_logo, 160, safe_fg, safe_bg)
+
+            if badge_img:
+                # Render badge to PNG in memory and embed as data URI in SVG center
+                png_buf = io.BytesIO()
+                badge_canvas = Image.new("RGBA", (180, 180), (0, 0, 0, 0))
+                draw = ImageDraw.Draw(badge_canvas)
+                draw.rounded_rectangle([(0, 0), (179, 179)], radius=36, fill=safe_bg)
+                resized = badge_img.convert("RGBA").resize((136, 136), Image.Resampling.LANCZOS)
+                badge_canvas.paste(resized, (22, 22), mask=resized)
+                badge_canvas.save(png_buf, format="PNG")
+                b64_data = base64.b64encode(png_buf.getvalue()).decode("ascii")
+
+                # Insert image overlay before </svg>
+                dim_match = re.search(r'viewBox="0 0 (\d+) (\d+)"', styled_svg)
+                if dim_match:
+                    vb_w, vb_h = float(dim_match.group(1)), float(dim_match.group(2))
+                    center_size = min(vb_w, vb_h) * 0.26
+                    cx = (vb_w - center_size) / 2
+                    cy = (vb_h - center_size) / 2
+                    overlay_tag = (
+                        f'<image x="{cx:.2f}" y="{cy:.2f}" width="{center_size:.2f}" '
+                        f'height="{center_size:.2f}" '
+                        f'href="data:image/png;base64,{b64_data}" />\n</svg>'
+                    )
+                    styled_svg = styled_svg.replace("</svg>", overlay_tag, 1)
+
         return styled_svg.encode("utf-8"), "image/svg+xml", f"qr-{safe_code}.svg"
 
     raise APIBadRequest(MESSAGE_ERROR_QR_FORMAT, error_code="INVALID_QR_FORMAT")

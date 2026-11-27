@@ -6,12 +6,17 @@ import type {
   BulkLinksResult,
   ClaimLinksPayload,
   ClaimLinksResult,
+  ConsumeLinkPayload,
   CreateLinkPayload,
   CreatedLinkResult,
+  GateInfoResult,
   LinkStatusFilter,
   PaginatedLinksResult,
+  RedirectResult,
   ShortUrlItem,
-  UpdateLinkPayload
+  UnlockLinkPayload,
+  UpdateLinkPayload,
+  UrlMetadataResult
 } from '@menu/components/links/types/linkTypes'
 
 export async function createShortLinkAction(payload: CreateLinkPayload): Promise<CreatedLinkResult> {
@@ -58,4 +63,56 @@ export async function bulkUpdateLinksAction(
 ): Promise<BulkLinksResult> {
   const response = await api.post<ApiEnvelope<BulkLinksResult>>('/links/bulk', payload)
   return response.data.data
+}
+
+export async function getGateInfoAction(shortCode: string): Promise<GateInfoResult> {
+  const response = await api.get<ApiEnvelope<GateInfoResult>>(`/links/${encodeURIComponent(shortCode)}/gate-info`)
+  return response.data.data
+}
+
+export async function unlockLinkAction(
+  shortCode: string,
+  payload: UnlockLinkPayload
+): Promise<RedirectResult> {
+  const response = await api.post<ApiEnvelope<RedirectResult>>(
+    `/links/${encodeURIComponent(shortCode)}/unlock`,
+    payload
+  )
+  return response.data.data
+}
+
+export async function consumeBurnLinkAction(
+  shortCode: string,
+  payload: ConsumeLinkPayload
+): Promise<RedirectResult> {
+  const response = await api.post<ApiEnvelope<RedirectResult>>(
+    `/links/${encodeURIComponent(shortCode)}/consume`,
+    payload
+  )
+  return response.data.data
+}
+
+export async function fetchUrlMetadataAction(url: string): Promise<UrlMetadataResult> {
+  const response = await api.post<ApiEnvelope<UrlMetadataResult>>('/links/fetch-metadata', { url })
+  return response.data.data
+}
+
+export async function downloadCustomQrAction(
+  shortCode: string,
+  formData: FormData
+): Promise<Blob> {
+  const response = await api.post(`/links/qr/${encodeURIComponent(shortCode)}`, formData, {
+    responseType: 'blob'
+  })
+  return response.data
+}
+
+export async function downloadOwnedCustomQrAction(
+  linkId: number,
+  formData: FormData
+): Promise<Blob> {
+  const response = await api.post(`/links/${linkId}/qr`, formData, {
+    responseType: 'blob'
+  })
+  return response.data
 }

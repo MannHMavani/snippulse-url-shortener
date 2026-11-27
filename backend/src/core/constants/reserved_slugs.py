@@ -34,5 +34,7 @@ RESERVED_SLUGS: frozenset[str] = frozenset(
         "analytics",
         "links",
         "qr",
+        "unlock",
+        "burn-confirm",
     }
 )

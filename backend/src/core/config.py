@@ -132,11 +132,14 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool = False
     COOKIE_PREFIX: str = "urlshort_"
     COOKIE_SAMESITE: Literal["lax", "strict"] = "lax"
+    LINK_UNLOCK_COOKIE_EXPIRE_SECONDS: int = Field(default=3600, ge=60, le=86400)
 
     # Rate Limiting & Bot Protection
     RATE_LIMIT_CREATE_PER_MIN: int = Field(default=20, ge=1, le=1000)
     RATE_LIMIT_AUTH_PER_MIN: int = Field(default=15, ge=1, le=500)
     RATE_LIMIT_REDIRECT_PER_MIN: int = Field(default=120, ge=10, le=10000)
+    RATE_LIMIT_UNLOCK_FAIL_PER_MIN: int = Field(default=5, ge=1, le=100)
+    RATE_LIMIT_METADATA_FETCH_PER_MIN: int = Field(default=15, ge=1, le=200)
     TURNSTILE_SECRET_KEY: str = ""
 
     # HTTP / Middleware

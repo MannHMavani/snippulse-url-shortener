@@ -71,3 +71,50 @@ def decode_token(
         raise APIUnauthorized(MESSAGE_ERROR_INVALID_TOKEN, error_code="INVALID_TOKEN_TYPE")
 
     return payload
+
+
+def create_link_unlock_token(
+    short_url_id: int,
+    password_version: int,
+    ttl_seconds: int = 3600,
+) -> str:
+    """Issue short-lived HS256 JWT authorizing access to a single password-protected link."""
+    now = utc_now()
+    expires = now + timedelta(seconds=ttl_seconds)
+    payload = {
+        "sub": str(short_url_id),
+        "ver": password_version,
+        "type": "link_unlock",
+        "iat": int(now.timestamp()),
+        "exp": int(expires.timestamp()),
+        "jti": secrets.token_urlsafe(16),
+    }
+    return jwt.encode(payload, settings.get_jwt_secret(), algorithm=JWT_ALGORITHM)
+
+
+def verify_link_unlock_token(
+    token: str,
+    short_url_id: int,
+    password_version: int,
+) -> bool:
+    """Return True strictly if token is valid, unexpired, and matches link ID & password version."""
+    if not token:
+        return False
+    try:
+        header = jwt.get_unverified_header(token)
+        if header.get("alg") != JWT_ALGORITHM:
+            return False
+        payload = jwt.decode(
+            token,
+            settings.get_jwt_secret(),
+            algorithms=[JWT_ALGORITHM],
+            options={"require": ["exp", "sub", "type", "ver", "jti"]},
+        )
+        return (
+            payload.get("type") == "link_unlock"
+            and payload.get("sub") == str(short_url_id)
+            and payload.get("ver") == password_version
+        )
+    except Exception:
+        return False
+

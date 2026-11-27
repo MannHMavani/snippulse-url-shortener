@@ -30,6 +30,7 @@ class UrlClick(Base):
                 "os",
                 "device_type",
                 "country",
+                "source",
             ],
         ),
         {"extend_existing": True},
@@ -52,3 +53,6 @@ class UrlClick(Base):
     device_type: Mapped[str] = mapped_column(String(32), default="Other", nullable=False)
     ip_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     country: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    source: Mapped[str] = mapped_column(
+        String(16), default="direct", server_default="direct", nullable=False
+    )

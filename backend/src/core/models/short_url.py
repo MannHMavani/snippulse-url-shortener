@@ -74,6 +74,16 @@ class ShortUrl(Base):
     activates_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     max_clicks: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    password_hash: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    password_version: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
+    is_one_time: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    og_title: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    og_description: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    og_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
     claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     click_count: Mapped[int] = mapped_column(
         BigInteger,

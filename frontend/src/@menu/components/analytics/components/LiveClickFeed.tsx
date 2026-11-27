@@ -133,6 +133,15 @@ export default function LiveClickFeed({
                       variant='outlined'
                       sx={{ height: 20, fontSize: '0.68rem', fontWeight: 600 }}
                     />
+                    {ev.source === 'qr' && (
+                      <Chip
+                        size='small'
+                        icon={<Icon icon='tabler:qrcode' width={12} />}
+                        label='QR'
+                        color='primary'
+                        sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
+                      />
+                    )}
                   </Box>
                   <Box className='mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]'>
                     <span className='inline-flex items-center gap-1'>

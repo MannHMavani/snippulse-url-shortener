@@ -21,15 +21,36 @@ class CreateLinkRequest(BaseModel):
         default=None,
         description="Optional custom domain ID for branded link",
     )
+    password: str | None = Field(default=None, max_length=128)
+    is_one_time: bool = Field(default=False)
+    og_title: str | None = Field(default=None, max_length=120)
+    og_description: str | None = Field(default=None, max_length=300)
+    og_image_url: str | None = Field(default=None, max_length=2048)
     turnstile_token: str | None = Field(default=None, max_length=4096)
 
-    @field_validator("custom_alias", "title", "turnstile_token", mode="before")
+    @field_validator(
+        "custom_alias",
+        "title",
+        "turnstile_token",
+        "password",
+        "og_title",
+        "og_description",
+        "og_image_url",
+        mode="before",
+    )
     @classmethod
     def _strip_empty_to_none(cls, value: str | None) -> str | None:
         if value is None:
             return None
         stripped = str(value).strip()
         return stripped or None
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str | None) -> str | None:
+        if value is not None and len(value) < 4:
+            raise ValueError("Passphrase must be between 4 and 128 characters.")
+        return value
 
 
 class UpdateLinkRequest(BaseModel):
@@ -44,13 +65,31 @@ class UpdateLinkRequest(BaseModel):
     clear_expires_at: bool = False
     max_clicks: int | None = Field(default=None, ge=1, le=10_000_000)
     clear_max_clicks: bool = False
+    password: str | None = Field(default=None, max_length=128)
+    clear_password: bool = False
+    is_one_time: bool | None = None
+    og_title: str | None = Field(default=None, max_length=120)
+    clear_og_title: bool = False
+    og_description: str | None = Field(default=None, max_length=300)
+    clear_og_description: bool = False
+    og_image_url: str | None = Field(default=None, max_length=2048)
+    clear_og_image_url: bool = False
 
-    @field_validator("title", mode="before")
+    @field_validator(
+        "title", "password", "og_title", "og_description", "og_image_url", mode="before"
+    )
     @classmethod
-    def _strip_title(cls, value: str | None) -> str | None:
+    def _strip_optional_strings(cls, value: str | None) -> str | None:
         if value is None:
             return None
         return str(value).strip() or None
+
+    @field_validator("password")
+    @classmethod
+    def _validate_password(cls, value: str | None) -> str | None:
+        if value is not None and len(value) < 4:
+            raise ValueError("Passphrase must be between 4 and 128 characters.")
+        return value
 
 
 class ShortUrlResponse(ORMBaseSchema):
@@ -68,6 +107,11 @@ class ShortUrlResponse(ORMBaseSchema):
     activates_at: datetime | None
     expires_at: datetime | None
     max_clicks: int | None
+    has_password: bool = False
+    is_one_time: bool = False
+    og_title: str | None = None
+    og_description: str | None = None
+    og_image_url: str | None = None
     click_count: int
     last_clicked_at: datetime | None
     created_at: datetime
@@ -88,6 +132,11 @@ class PublicLinkCreatedResponse(BaseModel):
     activates_at: datetime | None = None
     expires_at: datetime | None = None
     max_clicks: int | None = None
+    has_password: bool = False
+    is_one_time: bool = False
+    og_title: str | None = None
+    og_description: str | None = None
+    og_image_url: str | None = None
     claim_token: str | None = None
     created_at: datetime
 
@@ -151,4 +200,47 @@ class BulkLinksRequest(BaseModel):
 
 LinkStatusFilter = Literal["all", "active", "paused", "expired", "scheduled"]
 QrFormat = Literal["png", "svg"]
+QrEccLevel = Literal["L", "M", "Q", "H"]
+QrPresetLogo = Literal["none", "snippulse", "sparkles", "shopping_bag", "shield"]
+
+
+class LinkUnlockRequest(BaseModel):
+    """Payload to unlock a password-protected link."""
+
+    password: str = Field(min_length=1, max_length=128)
+    source: Literal["direct", "qr"] = "direct"
+
+    @field_validator("password", mode="before")
+    @classmethod
+    def _strip_password(cls, value: str | None) -> str:
+        return (value or "").strip()
+
+
+class LinkConsumeRequest(BaseModel):
+    """Payload to open and consume a one-time burn link."""
+
+    source: Literal["direct", "qr"] = "direct"
+
+
+class LinkGateInfoResponse(BaseModel):
+    """Safe public metadata returned for protected link gate screens."""
+
+    short_code: str
+    title: str | None = None
+    gate_type: Literal["password", "burn"]
+
+
+class FetchMetadataRequest(BaseModel):
+    """Payload to extract Open Graph metadata from an SSRF-safe URL."""
+
+    url: str = Field(min_length=1, max_length=2048)
+
+
+class UrlMetadataResponse(BaseModel):
+    """Extracted Open Graph metadata from destination page."""
+
+    og_title: str | None = None
+    og_description: str | None = None
+    og_image_url: str | None = None
+
 QrEccLevel = Literal["L", "M", "Q", "H"]

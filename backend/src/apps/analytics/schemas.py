@@ -11,6 +11,8 @@ class DailyClickPoint(BaseModel):
     date: str
     clicks: int
     unique_visitors: int
+    qr_clicks: int = 0
+    direct_clicks: int = 0
 
 
 class BreakdownItem(BaseModel):
@@ -65,6 +67,7 @@ class LinkAnalyticsResponse(BaseModel):
     operating_systems: list[BreakdownItem]
     devices: list[BreakdownItem]
     countries: list[BreakdownItem]
+    sources: list[BreakdownItem] = []
 
 
 class LiveClickEvent(BaseModel):
@@ -83,6 +86,7 @@ class LiveClickEvent(BaseModel):
     os: str = "Unknown"
     device_type: str = "Other"
     referrer_domain: str | None = None
+    source: str = "direct"
     clicked_at: str
 
 

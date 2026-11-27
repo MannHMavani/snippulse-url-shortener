@@ -1,12 +1,14 @@
 """Strict URL validation, self-loop protection, and DNS/IP SSRF blocking."""
 
 import asyncio
+import html
 import ipaddress
+import re
 import socket
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 from sqlalchemy import select
@@ -427,3 +429,104 @@ async def validate_and_normalize_url(
     )
     await check_url_reputation(normalized, host, db=db, redis_client=redis_client)
     return normalized
+
+
+_TITLE_PATTERN = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_OG_TITLE_PATTERN = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:title|twitter:title)["\'][^>]+content=["\'](.*?)["\']',
+    re.IGNORECASE | re.DOTALL,
+)
+_OG_DESC_PATTERN = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:description|description|twitter:description)["\'][^>]+content=["\'](.*?)["\']',
+    re.IGNORECASE | re.DOTALL,
+)
+_OG_IMAGE_PATTERN = re.compile(
+    r'<meta[^>]+(?:property|name)=["\'](?:og:image|og:image:url|twitter:image)["\'][^>]+content=["\'](.*?)["\']',
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _clean_meta_text(raw: str | None, max_len: int) -> str | None:
+    if not raw:
+        return None
+    cleaned = re.sub(r"\s+", " ", html.unescape(raw)).strip()
+    return cleaned[:max_len] if cleaned else None
+
+
+async def fetch_safe_url_metadata(
+    raw_url: str,
+    db: AsyncSession,
+    redis_client: Any = None,
+) -> dict[str, str | None]:
+    """Fetch Open Graph title, description, and image URL from an SSRF-validated public URL."""
+    current_url = await validate_and_normalize_url(raw_url, db=db, redis_client=redis_client)
+    headers = {
+        "User-Agent": "SnipPulse-Bot/1.0 (+https://snippulse.local/bot)",
+        "Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+    }
+
+    html_content = ""
+    async with httpx.AsyncClient(timeout=3.5, verify=True, follow_redirects=False) as client:
+        for _ in range(3):
+            try:
+                resp = await client.get(current_url, headers=headers)
+            except Exception:
+                break
+
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location")
+                if not loc:
+                    break
+                next_url = urljoin(current_url, loc.strip())
+                try:
+                    current_url = await validate_and_normalize_url(
+                        next_url, db=db, redis_client=redis_client
+                    )
+                except Exception:
+                    break
+                continue
+
+            if resp.status_code == 200:
+                c_type = resp.headers.get("content-type", "").lower()
+                if "text/html" in c_type or "xhtml" in c_type:
+                    # Read max 256KB to guard memory
+                    html_content = resp.text[:262144]
+            break
+
+    if not html_content:
+        return {"og_title": None, "og_description": None, "og_image_url": None}
+
+    og_title_match = _OG_TITLE_PATTERN.search(html_content)
+    title_match = _TITLE_PATTERN.search(html_content)
+    og_title = None
+    if og_title_match:
+        og_title = _clean_meta_text(og_title_match.group(1), 120)
+    elif title_match:
+        og_title = _clean_meta_text(title_match.group(1), 120)
+
+    og_desc_match = _OG_DESC_PATTERN.search(html_content)
+    og_desc = _clean_meta_text(og_desc_match.group(1), 300) if og_desc_match else None
+
+    og_image_match = _OG_IMAGE_PATTERN.search(html_content)
+    og_image = None
+    if og_image_match:
+        raw_img = html.unescape(og_image_match.group(1)).strip()
+        if raw_img:
+            resolved_img = urljoin(current_url, raw_img)
+            # Basic validation of candidate image URL
+            if resolved_img.lower().startswith(("http://", "https://")):
+                try:
+                    parsed_img = urlsplit(resolved_img)
+                    if parsed_img.hostname and parsed_img.hostname.rstrip(
+                        "."
+                    ).lower() not in settings.internal_hosts:
+                        og_image = resolved_img[:2048]
+                except Exception:
+                    og_image = None
+
+    return {
+        "og_title": og_title,
+        "og_description": og_desc,
+        "og_image_url": og_image,
+    }
+

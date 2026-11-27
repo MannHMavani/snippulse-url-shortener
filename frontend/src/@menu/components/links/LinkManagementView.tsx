@@ -500,6 +500,36 @@ export default function LinkManagementView() {
                               {link.is_custom_alias && (
                                 <Chip label='Custom' size='small' variant='outlined' sx={{ height: 20 }} />
                               )}
+                              {link.has_password && (
+                                <Chip
+                                  icon={<Icon icon='tabler:lock' width={11} />}
+                                  label='Protected'
+                                  size='small'
+                                  color='warning'
+                                  variant='outlined'
+                                  sx={{ height: 20, fontSize: '0.68rem' }}
+                                />
+                              )}
+                              {link.is_one_time && (
+                                <Chip
+                                  icon={<Icon icon='tabler:flame' width={11} />}
+                                  label='Burn'
+                                  size='small'
+                                  color='error'
+                                  variant='outlined'
+                                  sx={{ height: 20, fontSize: '0.68rem' }}
+                                />
+                              )}
+                              {(link.og_title || link.og_image_url) && (
+                                <Chip
+                                  icon={<Icon icon='tabler:share' width={11} />}
+                                  label='OG'
+                                  size='small'
+                                  color='info'
+                                  variant='outlined'
+                                  sx={{ height: 20, fontSize: '0.68rem' }}
+                                />
+                              )}
                             </Box>
                             {link.title && (
                               <Typography variant='caption' color='text.secondary' noWrap>
@@ -648,6 +678,41 @@ export default function LinkManagementView() {
                               {link.title}
                             </Typography>
                           )}
+                          <Box className='mt-1 flex flex-wrap gap-1'>
+                            {link.is_custom_alias && (
+                              <Chip label='Custom' size='small' variant='outlined' sx={{ height: 18, fontSize: '0.65rem' }} />
+                            )}
+                            {link.has_password && (
+                              <Chip
+                                icon={<Icon icon='tabler:lock' width={11} />}
+                                label='Protected'
+                                size='small'
+                                color='warning'
+                                variant='outlined'
+                                sx={{ height: 18, fontSize: '0.65rem' }}
+                              />
+                            )}
+                            {link.is_one_time && (
+                              <Chip
+                                icon={<Icon icon='tabler:flame' width={11} />}
+                                label='Burn'
+                                size='small'
+                                color='error'
+                                variant='outlined'
+                                sx={{ height: 18, fontSize: '0.65rem' }}
+                              />
+                            )}
+                            {(link.og_title || link.og_image_url) && (
+                              <Chip
+                                icon={<Icon icon='tabler:share' width={11} />}
+                                label='OG'
+                                size='small'
+                                color='info'
+                                variant='outlined'
+                                sx={{ height: 18, fontSize: '0.65rem' }}
+                              />
+                            )}
+                          </Box>
                         </Box>
                       </Box>
                       <Chip label={status.label} color={status.color} size='small' />

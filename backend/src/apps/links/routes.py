@@ -1,7 +1,17 @@
 """FastAPI routes for link CRUD, claiming, CSV export, QR Studio, abuse, and redirects."""
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Path, Query, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    Path,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from apps.links.schemas import (
@@ -9,23 +19,32 @@ from apps.links.schemas import (
     BulkLinksRequest,
     ClaimLinksRequest,
     CreateLinkRequest,
+    FetchMetadataRequest,
+    LinkConsumeRequest,
     LinkStatusFilter,
+    LinkUnlockRequest,
     QrEccLevel,
     QrFormat,
+    QrPresetLogo,
     UpdateLinkRequest,
 )
 from apps.links.services import (
+    _validate_logo_upload,
     bulk_update_user_links,
     claim_anonymous_links,
+    consume_one_time_link,
     create_short_link,
     delete_user_link,
     export_user_links_csv,
+    fetch_link_metadata,
+    get_link_gate_info,
     get_owned_link_qr,
     get_public_link_qr,
     get_user_link,
     list_user_links,
     resolve_and_redirect,
     submit_abuse_report,
+    unlock_protected_link,
     update_user_link,
 )
 from core.config import settings
@@ -36,7 +55,11 @@ from core.dependencies.auth import (
     require_csrf_unless_api_key,
     require_user_or_api_key,
 )
-from core.dependencies.rate_limit import rate_limit_create, rate_limit_redirect
+from core.dependencies.rate_limit import (
+    rate_limit_create,
+    rate_limit_metadata_fetch,
+    rate_limit_redirect,
+)
 from core.helpers.base import extract_client_ip
 from core.models import User
 from core.redis import get_redis
@@ -141,6 +164,24 @@ async def report_abuse(
     return await submit_abuse_report(db, payload, extract_client_ip(request))
 
 
+@router.post(
+    "/fetch-metadata",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[
+        Depends(rate_limit_metadata_fetch()),
+        Depends(require_user_or_api_key("links:write")),
+        Depends(require_csrf_unless_api_key),
+    ],
+)
+async def fetch_metadata(
+    payload: FetchMetadataRequest,
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+) -> APIResponse:
+    """Safely fetch title and Open Graph metadata from a remote web page."""
+    return await fetch_link_metadata(payload, db=db, redis_client=redis_client)
+
+
 @router.get("/qr/{short_code}", include_in_schema=settings.openapi_enabled)
 async def public_qr(
     short_code: str,
@@ -149,6 +190,7 @@ async def public_qr(
     fg: str = Query(default="#0F172A"),
     bg: str = Query(default="#FFFFFF"),
     ecc: QrEccLevel = Query(default="M"),
+    preset_logo: QrPresetLogo = Query(default="none"),
     db: AsyncSession = Depends(get_async_db),
 ) -> Response:
     """Download customized QR code (PNG or SVG) for an active public short code."""
@@ -160,6 +202,97 @@ async def public_qr(
         fg_color=fg,
         bg_color=bg,
         ecc=ecc,
+        preset_logo=preset_logo,
+    )
+
+
+@router.post("/qr/{short_code}", include_in_schema=settings.openapi_enabled)
+async def public_qr_with_logo(
+    short_code: str,
+    format: QrFormat = Form(default="png"),
+    size: int = Form(default=10),
+    fg: str = Form(default="#0F172A"),
+    bg: str = Form(default="#FFFFFF"),
+    ecc: QrEccLevel = Form(default="M"),
+    preset_logo: QrPresetLogo = Form(default="none"),
+    logo_file: UploadFile | None = File(default=None),
+    db: AsyncSession = Depends(get_async_db),
+) -> Response:
+    """Generate and download customized QR code with custom logo overlay."""
+    logo_bytes = await _validate_logo_upload(logo_file)
+    return await get_public_link_qr(
+        db,
+        short_code,
+        format,
+        size=size,
+        fg_color=fg,
+        bg_color=bg,
+        ecc=ecc,
+        preset_logo=preset_logo,
+        logo_bytes=logo_bytes,
+    )
+
+
+@router.get("/{short_code}/gate-info", include_in_schema=settings.openapi_enabled)
+async def gate_info(
+    short_code: str,
+    request: Request,
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+) -> APIResponse:
+    """Fetch public gate metadata (title/gate_type) for unlock/burn screens."""
+    return await get_link_gate_info(short_code, request, db, redis_client=redis_client)
+
+
+@router.post(
+    "/{short_code}/unlock",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(rate_limit_redirect())],
+)
+async def unlock_link(
+    short_code: str,
+    payload: LinkUnlockRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+    session_factory: async_sessionmaker[AsyncSession] = Depends(get_async_session_factory),
+) -> APIResponse:
+    """Verify link password, set 1-hour HttpOnly cookie, and return redirect destination."""
+    return await unlock_protected_link(
+        short_code,
+        payload,
+        request,
+        background_tasks,
+        db,
+        redis_client,
+        session_factory,
+    )
+
+
+@router.post(
+    "/{short_code}/consume",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(rate_limit_redirect())],
+)
+async def consume_link(
+    short_code: str,
+    payload: LinkConsumeRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+    session_factory: async_sessionmaker[AsyncSession] = Depends(get_async_session_factory),
+) -> APIResponse:
+    """Consume a one-time link, incrementing click count to 1 and returning destination."""
+    return await consume_one_time_link(
+        short_code,
+        payload,
+        request,
+        background_tasks,
+        db,
+        redis_client,
+        session_factory,
     )
 
 
@@ -212,6 +345,7 @@ async def owned_qr(
     fg: str = Query(default="#0F172A"),
     bg: str = Query(default="#FFFFFF"),
     ecc: QrEccLevel = Query(default="M"),
+    preset_logo: QrPresetLogo = Query(default="none"),
     current_user: User = Depends(require_user_or_api_key("links:read")),
     db: AsyncSession = Depends(get_async_db),
 ) -> Response:
@@ -225,6 +359,36 @@ async def owned_qr(
         fg_color=fg,
         bg_color=bg,
         ecc=ecc,
+        preset_logo=preset_logo,
+    )
+
+
+@router.post("/{link_id}/qr", include_in_schema=settings.openapi_enabled)
+async def owned_qr_with_logo(
+    link_id: int = Path(ge=1, le=9_223_372_036_854_775_807),
+    format: QrFormat = Form(default="png"),
+    size: int = Form(default=10),
+    fg: str = Form(default="#0F172A"),
+    bg: str = Form(default="#FFFFFF"),
+    ecc: QrEccLevel = Form(default="M"),
+    preset_logo: QrPresetLogo = Form(default="none"),
+    logo_file: UploadFile | None = File(default=None),
+    current_user: User = Depends(require_user_or_api_key("links:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> Response:
+    """Generate and download customized QR code with custom logo overlay for an owned link."""
+    logo_bytes = await _validate_logo_upload(logo_file)
+    return await get_owned_link_qr(
+        db,
+        link_id,
+        current_user.id,
+        format,
+        size=size,
+        fg_color=fg,
+        bg_color=bg,
+        ecc=ecc,
+        preset_logo=preset_logo,
+        logo_bytes=logo_bytes,
     )
 
 
@@ -240,8 +404,8 @@ async def redirect_short_code(
     db: AsyncSession = Depends(get_async_db),
     redis_client=Depends(get_redis),
     session_factory: async_sessionmaker[AsyncSession] = Depends(get_async_session_factory),
-) -> RedirectResponse:
-    """Resolve short code and return 302 temporary redirect."""
+) -> Response:
+    """Resolve short code and return 302 temporary redirect, OG html card, or 423 gate."""
     return await resolve_and_redirect(
         short_code,
         request,

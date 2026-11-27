@@ -69,6 +69,7 @@ class ClickEventData:
     client_ip: str
     country: str | None
     increment_counter: bool
+    source: str = "direct"
     clicked_at: datetime | None = None
 
 
@@ -112,6 +113,7 @@ async def record_clicks_batch(
                         device_type=device_type,
                         ip_hash=ip_digest,
                         country=country,
+                        source=ev.source or "direct",
                     )
                 )
 
@@ -166,6 +168,7 @@ async def record_click(
     cf_country: str | None = None,
     x_country: str | None = None,
     increment_counter: bool = True,
+    source: str = "direct",
 ) -> None:
     """Direct single-click fallback when Redis Stream buffering is unavailable."""
     country = resolve_country_code(client_ip, cf_country, x_country)
@@ -179,6 +182,7 @@ async def record_click(
                 client_ip=client_ip,
                 country=country,
                 increment_counter=increment_counter,
+                source=source,
                 clicked_at=utc_now(),
             )
         ],
@@ -376,12 +380,13 @@ async def _build_link_analytics_payload(
     dialect_name = db.bind.dialect.name if db.bind is not None else ""
     period_clicks = 0
     unique_visitors = 0
-    counts_by_day: dict[str, tuple[int, int]] = {}
+    counts_by_day: dict[str, tuple[int, ...]] = {}
     top_referrers: list[BreakdownItem] = []
     browsers: list[BreakdownItem] = []
     operating_systems: list[BreakdownItem] = []
     devices: list[BreakdownItem] = []
     countries: list[BreakdownItem] = []
+    sources: list[BreakdownItem] = []
 
     if dialect_name == "postgresql":
         # Single Index-Only Scan over ix_url_clicks_analytics_cover replaces 7 round-trips.
@@ -395,6 +400,7 @@ async def _build_link_analytics_payload(
                     os,
                     device_type,
                     country,
+                    source,
                     ip_hash
                 FROM url_clicks
                 WHERE short_url_id = :link_id
@@ -408,21 +414,32 @@ async def _build_link_analytics_payload(
                 GROUPING(os) AS g_os,
                 GROUPING(device_type) AS g_device,
                 GROUPING(country) AS g_country,
+                GROUPING(source) AS g_source,
                 day,
                 referrer_domain,
                 browser,
                 os,
                 device_type,
                 country,
+                source,
                 COUNT(*) AS cnt,
                 CASE
                     WHEN GROUPING(day) = 0 OR (
                         GROUPING(day) = 1 AND GROUPING(referrer_domain) = 1
                         AND GROUPING(browser) = 1 AND GROUPING(os) = 1
                         AND GROUPING(device_type) = 1 AND GROUPING(country) = 1
+                        AND GROUPING(source) = 1
                     ) THEN COUNT(DISTINCT ip_hash)
                     ELSE 0
-                END AS uniq
+                END AS uniq,
+                CASE
+                    WHEN GROUPING(day) = 0 THEN COUNT(*) FILTER (WHERE source = 'qr')
+                    ELSE 0
+                END AS qr_cnt,
+                CASE
+                    WHEN GROUPING(day) = 0 THEN COUNT(*) FILTER (WHERE source = 'direct')
+                    ELSE 0
+                END AS direct_cnt
             FROM base
             GROUP BY GROUPING SETS (
                 (),
@@ -431,7 +448,8 @@ async def _build_link_analytics_payload(
                 (browser),
                 (os),
                 (device_type),
-                (country)
+                (country),
+                (source)
             )
             """
         )
@@ -447,44 +465,62 @@ async def _build_link_analytics_payload(
         os_items: list[BreakdownItem] = []
         device_items: list[BreakdownItem] = []
         country_items: list[BreakdownItem] = []
+        source_items: list[BreakdownItem] = []
 
         for row in rows:
-            g_day, g_ref, g_browser, g_os, g_device, g_country = (
+            g_day, g_ref, g_browser, g_os, g_device, g_country, g_source = (
                 int(row[0]),
                 int(row[1]),
                 int(row[2]),
                 int(row[3]),
                 int(row[4]),
                 int(row[5]),
+                int(row[6]),
             )
-            cnt = int(row[12] or 0)
-            uniq = int(row[13] or 0)
+            cnt = int(row[14] or 0)
+            uniq = int(row[15] or 0)
+            qr_cnt = int(row[16] or 0)
+            direct_cnt = int(row[17] or 0)
 
-            if (g_day, g_ref, g_browser, g_os, g_device, g_country) == (1, 1, 1, 1, 1, 1):
+            all_grouped = (
+                g_day == 1
+                and g_ref == 1
+                and g_browser == 1
+                and g_os == 1
+                and g_device == 1
+                and g_country == 1
+                and g_source == 1
+            )
+            if all_grouped:
                 period_clicks = cnt
                 unique_visitors = uniq
             elif g_day == 0:
-                if row[6] is not None:
-                    counts_by_day[str(row[6])[:10]] = (cnt, uniq)
+                if row[7] is not None:
+                    counts_by_day[str(row[7])[:10]] = (cnt, uniq, qr_cnt, direct_cnt)
             elif g_ref == 0:
                 ref_items.append(
-                    BreakdownItem(label=str(row[7]) if row[7] else "Direct", count=cnt)
+                    BreakdownItem(label=str(row[8]) if row[8] else "Direct", count=cnt)
                 )
             elif g_browser == 0:
                 browser_items.append(
-                    BreakdownItem(label=str(row[8]) if row[8] else "Unknown", count=cnt)
+                    BreakdownItem(label=str(row[9]) if row[9] else "Unknown", count=cnt)
                 )
             elif g_os == 0:
                 os_items.append(
-                    BreakdownItem(label=str(row[9]) if row[9] else "Unknown", count=cnt)
+                    BreakdownItem(label=str(row[10]) if row[10] else "Unknown", count=cnt)
                 )
             elif g_device == 0:
                 device_items.append(
-                    BreakdownItem(label=str(row[10]) if row[10] else "Other", count=cnt)
+                    BreakdownItem(label=str(row[11]) if row[11] else "Other", count=cnt)
                 )
             elif g_country == 0:
                 country_items.append(
-                    BreakdownItem(label=str(row[11]) if row[11] else "Unknown", count=cnt)
+                    BreakdownItem(label=str(row[12]) if row[12] else "Unknown", count=cnt)
+                )
+            elif g_source == 0:
+                s_lbl = "QR Scan" if str(row[13]).lower() == "qr" else "Direct"
+                source_items.append(
+                    BreakdownItem(label=s_lbl, count=cnt)
                 )
 
         top_referrers = sorted(ref_items, key=lambda item: item.count, reverse=True)[:10]
@@ -492,6 +528,7 @@ async def _build_link_analytics_payload(
         operating_systems = sorted(os_items, key=lambda item: item.count, reverse=True)[:10]
         devices = sorted(device_items, key=lambda item: item.count, reverse=True)[:10]
         countries = sorted(country_items, key=lambda item: item.count, reverse=True)[:10]
+        sources = sorted(source_items, key=lambda item: item.count, reverse=True)[:10]
     else:
         period_stmt = select(
             func.count(UrlClick.id),
@@ -511,6 +548,8 @@ async def _build_link_analytics_payload(
                 day_expr.label("day"),
                 func.count(UrlClick.id),
                 func.count(func.distinct(UrlClick.ip_hash)),
+                func.count(case((UrlClick.source == "qr", 1))),
+                func.count(case((UrlClick.source == "direct", 1))),
             )
             .where(
                 UrlClick.short_url_id == link.id,
@@ -521,7 +560,7 @@ async def _build_link_analytics_payload(
         )
         series_rows = (await db.execute(series_stmt)).all()
         counts_by_day = {
-            str(row[0])[:10]: (int(row[1]), int(row[2]))
+            str(row[0])[:10]: (int(row[1]), int(row[2]), int(row[3] or 0), int(row[4] or 0))
             for row in series_rows
             if row[0] is not None
         }
@@ -541,6 +580,16 @@ async def _build_link_analytics_payload(
         countries = await _fetch_breakdown(
             db, link.id, UrlClick.country, start_dt, end_dt, default_label="Unknown"
         )
+        raw_sources = await _fetch_breakdown(
+            db, link.id, UrlClick.source, start_dt, end_dt, default_label="direct"
+        )
+        sources = [
+            BreakdownItem(
+                label="QR Scan" if item.label.lower() == "qr" else "Direct",
+                count=item.count,
+            )
+            for item in raw_sources
+        ]
 
     short_url = f"{settings.SHORT_BASE_URL.rstrip('/')}/{link.short_code}"
     return (
@@ -569,6 +618,7 @@ async def _build_link_analytics_payload(
             operating_systems=operating_systems,
             devices=devices,
             countries=countries,
+            sources=sources,
         ),
         is_custom,
     )
@@ -626,8 +676,11 @@ async def export_link_analytics_csv(
     payload, is_custom = await _build_link_analytics_payload(
         db, link_id, user_id, days, start_date=start_date, end_date=end_date
     )
-    headers = ["date", "clicks", "unique_visitors"]
-    rows = [[pt.date, pt.clicks, pt.unique_visitors] for pt in payload.daily_series]
+    headers = ["date", "clicks", "unique_visitors", "qr_clicks", "direct_clicks"]
+    rows = [
+        [pt.date, pt.clicks, pt.unique_visitors, pt.qr_clicks, pt.direct_clicks]
+        for pt in payload.daily_series
+    ]
     csv_bytes = render_csv_bytes(headers, rows)
     safe_code = payload.link.short_code
     suffix = f"{payload.start_date}_to_{payload.end_date}" if is_custom else f"{days}d"
@@ -694,6 +747,7 @@ async def get_recent_live_snapshot(
             UrlClick.os,
             UrlClick.device_type,
             UrlClick.referrer_domain,
+            UrlClick.source,
             UrlClick.clicked_at,
         )
         .select_from(UrlClick)
@@ -719,7 +773,8 @@ async def get_recent_live_snapshot(
             os=str(row[7]),
             device_type=str(row[8]),
             referrer_domain=row[9],
-            clicked_at=(ensure_utc(row[10]) or utc_now()).isoformat(),
+            source=str(row[10] or "direct"),
+            clicked_at=(ensure_utc(row[11]) or utc_now()).isoformat(),
         )
         for row in recent_rows
     ]

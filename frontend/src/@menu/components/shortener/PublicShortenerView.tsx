@@ -13,18 +13,25 @@ import Card from '@mui/material/Card'
 import CardContent from '@mui/material/CardContent'
 import Chip from '@mui/material/Chip'
 import FormControl from '@mui/material/FormControl'
+import FormControlLabel from '@mui/material/FormControlLabel'
 import Grid from '@mui/material/Grid'
+import IconButton from '@mui/material/IconButton'
 import InputAdornment from '@mui/material/InputAdornment'
 import InputLabel from '@mui/material/InputLabel'
 import MenuItem from '@mui/material/MenuItem'
 import Select from '@mui/material/Select'
+import Switch from '@mui/material/Switch'
 import TextField from '@mui/material/TextField'
 import Tooltip from '@mui/material/Tooltip'
 import Typography from '@mui/material/Typography'
 import QRCode from 'qrcode'
 
 import { extractApiErrorMessage } from '@/api/api'
-import { claimAnonymousLinksAction, createShortLinkAction } from '@/api-actions/linkActions'
+import {
+  claimAnonymousLinksAction,
+  createShortLinkAction,
+  fetchUrlMetadataAction
+} from '@/api-actions/linkActions'
 import { useAuth } from '@/hooks/useAuth'
 import { formatDateTime, formatRelativeTime } from '@/utils/formatters'
 import {
@@ -76,6 +83,13 @@ export default function PublicShortenerView() {
   const [utmSource, setUtmSource] = useState('')
   const [utmMedium, setUtmMedium] = useState('')
   const [utmCampaign, setUtmCampaign] = useState('')
+  const [password, setPassword] = useState('')
+  const [showPassword, setShowPassword] = useState(false)
+  const [isOneTime, setIsOneTime] = useState(false)
+  const [ogTitle, setOgTitle] = useState('')
+  const [ogDescription, setOgDescription] = useState('')
+  const [ogImageUrl, setOgImageUrl] = useState('')
+  const [fetchingMetadata, setFetchingMetadata] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [claiming, setClaiming] = useState(false)
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
@@ -144,12 +158,20 @@ export default function PublicShortenerView() {
       }
 
       if (isAuthenticated) {
+        if (password.trim() && (password.trim().length < 4 || password.trim().length > 128)) {
+          setErrorMsg('Passphrase must be between 4 and 128 characters.')
+          setSubmitting(false)
+          return
+        }
         if (domainId) payload.domain_id = Number(domainId)
         if (customAlias.trim()) payload.custom_alias = customAlias.trim()
         if (title.trim()) payload.title = title.trim()
         if (activatesAt) payload.activates_at = new Date(activatesAt).toISOString()
         if (expiresAt) payload.expires_at = new Date(expiresAt).toISOString()
-        if (maxClicks.trim()) {
+        if (isOneTime) {
+          payload.is_one_time = true
+          payload.max_clicks = 1
+        } else if (maxClicks.trim()) {
           const parsedMax = Number.parseInt(maxClicks, 10)
           if (!Number.isFinite(parsedMax) || parsedMax < 1) {
             setErrorMsg('Max clicks must be a positive whole number.')
@@ -158,6 +180,10 @@ export default function PublicShortenerView() {
           }
           payload.max_clicks = parsedMax
         }
+        if (password.trim()) payload.password = password.trim()
+        if (ogTitle.trim()) payload.og_title = ogTitle.trim()
+        if (ogDescription.trim()) payload.og_description = ogDescription.trim()
+        if (ogImageUrl.trim()) payload.og_image_url = ogImageUrl.trim()
       }
 
       const created = await createShortLinkAction(payload)
@@ -181,11 +207,42 @@ export default function PublicShortenerView() {
       setUtmSource('')
       setUtmMedium('')
       setUtmCampaign('')
+      setPassword('')
+      setShowPassword(false)
+      setIsOneTime(false)
+      setOgTitle('')
+      setOgDescription('')
+      setOgImageUrl('')
       showToast('Short link ready to share.', 'success')
     } catch (err) {
       setErrorMsg(extractApiErrorMessage(err, 'Could not shorten URL.'))
     } finally {
       setSubmitting(false)
+    }
+  }
+
+  const handleFetchMetadata = async () => {
+    if (!originalUrl.trim()) {
+      setErrorMsg('Please enter a destination URL before fetching metadata.')
+      return
+    }
+    const err = validateClientUrl(originalUrl)
+    if (err) {
+      setErrorMsg(err)
+      return
+    }
+    setFetchingMetadata(true)
+    setErrorMsg(null)
+    try {
+      const meta = await fetchUrlMetadataAction(originalUrl.trim())
+      if (meta.og_title && !ogTitle) setOgTitle(meta.og_title)
+      if (meta.og_description && !ogDescription) setOgDescription(meta.og_description)
+      if (meta.og_image_url && !ogImageUrl) setOgImageUrl(meta.og_image_url)
+      showToast('Metadata fetched from destination URL.', 'success')
+    } catch (e) {
+      showToast(extractApiErrorMessage(e, 'Could not fetch metadata from destination.'), 'warning')
+    } finally {
+      setFetchingMetadata(false)
     }
   }
 
@@ -432,9 +489,121 @@ export default function PublicShortenerView() {
                         type='number'
                         label='Max clicks (optional)'
                         inputProps={{ min: 1 }}
-                        value={maxClicks}
+                        value={isOneTime ? '1' : maxClicks}
+                        disabled={isOneTime}
+                        helperText={isOneTime ? 'Locked to 1 for burn links' : undefined}
                         onChange={e => setMaxClicks(e.target.value)}
                       />
+                    </Grid>
+
+                    <Grid item xs={12} sm={6}>
+                      <FormControlLabel
+                        control={
+                          <Switch
+                            checked={isOneTime}
+                            onChange={e => {
+                              const checked = e.target.checked
+                              setIsOneTime(checked)
+                              if (checked) setMaxClicks('1')
+                            }}
+                          />
+                        }
+                        label={
+                          <Box>
+                            <Typography variant='body2' fontWeight={600}>
+                              One-Time / Burn Link
+                            </Typography>
+                            <Typography variant='caption' color='text.secondary'>
+                              Auto-expires after 1 click (immune to bot previews)
+                            </Typography>
+                          </Box>
+                        }
+                      />
+                    </Grid>
+
+                    <Grid item xs={12} sm={6}>
+                      <TextField
+                        fullWidth
+                        label='Passphrase (optional)'
+                        placeholder='Secret to unlock link'
+                        type={showPassword ? 'text' : 'password'}
+                        value={password}
+                        onChange={e => setPassword(e.target.value)}
+                        helperText='4–128 characters'
+                        InputProps={{
+                          endAdornment: (
+                            <InputAdornment position='end'>
+                              <IconButton
+                                size='small'
+                                onClick={() => setShowPassword(prev => !prev)}
+                                edge='end'
+                              >
+                                <Icon icon={showPassword ? 'tabler:eye-off' : 'tabler:eye'} width={18} />
+                              </IconButton>
+                            </InputAdornment>
+                          )
+                        }}
+                      />
+                    </Grid>
+
+                    {/* Open Graph Overrides */}
+                    <Grid item xs={12}>
+                      <Box className='rounded-lg border border-[var(--border-hairline)] p-3'>
+                        <Box className='mb-2 flex items-center justify-between'>
+                          <Box className='flex items-center gap-1.5'>
+                            <Icon icon='tabler:share' width={16} className='text-[var(--accent-text)]' />
+                            <Typography variant='subtitle2' fontWeight={600}>
+                              Social Preview Overrides (Open Graph)
+                            </Typography>
+                          </Box>
+                          <Button
+                            size='small'
+                            variant='outlined'
+                            disabled={fetchingMetadata || !originalUrl.trim()}
+                            onClick={() => void handleFetchMetadata()}
+                            startIcon={<Icon icon='tabler:world-download' width={14} />}
+                          >
+                            {fetchingMetadata ? 'Fetching...' : 'Fetch from URL'}
+                          </Button>
+                        </Box>
+                        <Grid container spacing={2}>
+                          <Grid item xs={12} sm={6}>
+                            <TextField
+                              fullWidth
+                              size='small'
+                              label='OG Title (optional)'
+                              placeholder='Exclusive Announcement'
+                              inputProps={{ maxLength: 120 }}
+                              value={ogTitle}
+                              onChange={e => setOgTitle(e.target.value)}
+                            />
+                          </Grid>
+                          <Grid item xs={12} sm={6}>
+                            <TextField
+                              fullWidth
+                              size='small'
+                              label='OG Image URL (optional)'
+                              placeholder='https://example.com/cover.png'
+                              inputProps={{ maxLength: 2048 }}
+                              value={ogImageUrl}
+                              onChange={e => setOgImageUrl(e.target.value)}
+                            />
+                          </Grid>
+                          <Grid item xs={12}>
+                            <TextField
+                              fullWidth
+                              size='small'
+                              multiline
+                              rows={2}
+                              label='OG Description (optional)'
+                              placeholder='Click to read our full special release...'
+                              inputProps={{ maxLength: 300 }}
+                              value={ogDescription}
+                              onChange={e => setOgDescription(e.target.value)}
+                            />
+                          </Grid>
+                        </Grid>
+                      </Box>
                     </Grid>
                   </Grid>
                 ) : (
@@ -448,7 +617,7 @@ export default function PublicShortenerView() {
                       <Typography variant='body2' color='text.secondary' sx={{ lineHeight: 1.5 }}>
                         Create a free account to unlock{' '}
                         <Box component='span' fontWeight={600} color='text.primary'>
-                          custom aliases, launch scheduling, and click caps
+                          custom aliases, launch scheduling, password protection, burn links, and custom social previews
                         </Box>
                         .
                       </Typography>
@@ -516,6 +685,39 @@ export default function PublicShortenerView() {
                   <Typography variant='caption' color='text.secondary' display='block'>
                     Redirects to {truncateDisplayUrl(result.original_url, 64)}
                   </Typography>
+
+                  <Box className='mt-2 flex flex-wrap gap-1.5'>
+                    {result.has_password && (
+                      <Chip
+                        size='small'
+                        icon={<Icon icon='tabler:lock' width={13} />}
+                        label='Password Protected'
+                        color='warning'
+                        variant='outlined'
+                        sx={{ height: 20, fontSize: '0.68rem' }}
+                      />
+                    )}
+                    {result.is_one_time && (
+                      <Chip
+                        size='small'
+                        icon={<Icon icon='tabler:flame' width={13} />}
+                        label='One-Time Burn'
+                        color='error'
+                        variant='outlined'
+                        sx={{ height: 20, fontSize: '0.68rem' }}
+                      />
+                    )}
+                    {(result.og_title || result.og_image_url) && (
+                      <Chip
+                        size='small'
+                        icon={<Icon icon='tabler:share' width={13} />}
+                        label='Social OG Card'
+                        color='info'
+                        variant='outlined'
+                        sx={{ height: 20, fontSize: '0.68rem' }}
+                      />
+                    )}
+                  </Box>
 
                   <Box className='mt-3 flex flex-wrap items-center gap-2'>
                     <Button

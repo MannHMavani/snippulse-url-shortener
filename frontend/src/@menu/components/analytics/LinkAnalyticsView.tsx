@@ -305,6 +305,9 @@ export default function LinkAnalyticsView({ linkId }: LinkAnalyticsViewProps) {
           <BreakdownCard title='Top Referrers' items={data.top_referrers} />
         </Grid>
         <Grid item xs={12} md={6}>
+          <BreakdownCard title='Traffic Source (Direct vs QR)' items={data.sources || []} />
+        </Grid>
+        <Grid item xs={12} md={6}>
           <BreakdownCard title='Devices' items={data.devices} />
         </Grid>
         <Grid item xs={12} md={6}>

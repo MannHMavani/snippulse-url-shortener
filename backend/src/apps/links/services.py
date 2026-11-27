@@ -1,12 +1,14 @@
 """Link CRUD, claiming, CSV export, QR Studio, abuse reports, and redirect services."""
 
+import io
 import re
 import secrets
 from datetime import datetime
 from typing import Any
 
-from fastapi import BackgroundTasks, Request, Response
-from fastapi.responses import RedirectResponse
+from fastapi import BackgroundTasks, Request, Response, UploadFile
+from fastapi.responses import HTMLResponse, RedirectResponse
+from PIL import Image, UnidentifiedImageError
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -19,8 +21,10 @@ from apps.links.helpers import (
     build_short_url,
     compute_cache_ttl,
     generate_qr_bytes,
+    is_social_preview_bot,
     link_cache_key,
     negative_cache_key,
+    render_og_html_response,
     serialize_short_url,
 )
 from apps.links.schemas import (
@@ -28,24 +32,33 @@ from apps.links.schemas import (
     BulkLinksRequest,
     ClaimLinksRequest,
     CreateLinkRequest,
+    FetchMetadataRequest,
+    LinkConsumeRequest,
     LinkStatusFilter,
+    LinkUnlockRequest,
     PaginatedLinksResponse,
     PublicLinkCreatedResponse,
     QrEccLevel,
     QrFormat,
+    QrPresetLogo,
     UpdateLinkRequest,
+    UrlMetadataResponse,
 )
 from core.config import settings
 from core.constants.messages.server_errors.links import MESSAGE_SERVER_SHORTCODE_EXHAUSTED
 from core.constants.messages.success.links import (
     MESSAGE_SUCCESS_ABUSE_REPORTED,
+    MESSAGE_SUCCESS_GATE_INFO_FETCHED,
+    MESSAGE_SUCCESS_LINK_CONSUMED,
     MESSAGE_SUCCESS_LINK_CREATED,
     MESSAGE_SUCCESS_LINK_DELETED,
     MESSAGE_SUCCESS_LINK_FETCHED,
+    MESSAGE_SUCCESS_LINK_UNLOCKED,
     MESSAGE_SUCCESS_LINK_UPDATED,
     MESSAGE_SUCCESS_LINKS_BULK_UPDATED,
     MESSAGE_SUCCESS_LINKS_CLAIMED,
     MESSAGE_SUCCESS_LINKS_FETCHED,
+    MESSAGE_SUCCESS_METADATA_FETCHED,
 )
 from core.constants.messages.validation_errors.links import (
     MESSAGE_ERROR_ALIAS_AUTH_REQUIRED,
@@ -55,17 +68,31 @@ from core.constants.messages.validation_errors.links import (
     MESSAGE_ERROR_LINK_EXPIRED,
     MESSAGE_ERROR_LINK_LIMIT_REACHED,
     MESSAGE_ERROR_LINK_NOT_FOUND,
+    MESSAGE_ERROR_LINK_PASSWORD_INVALID,
+    MESSAGE_ERROR_LINK_PASSWORD_LENGTH,
+    MESSAGE_ERROR_LINK_PASSWORD_REQUIRED,
     MESSAGE_ERROR_LINK_PAUSED,
     MESSAGE_ERROR_LINK_SCHEDULED,
+    MESSAGE_ERROR_OG_AUTH_REQUIRED,
+    MESSAGE_ERROR_OG_IMAGE_INVALID,
+    MESSAGE_ERROR_ONE_TIME_AUTH_REQUIRED,
+    MESSAGE_ERROR_PASSWORD_AUTH_REQUIRED,
+    MESSAGE_ERROR_QR_LOGO_INVALID,
+    MESSAGE_ERROR_QR_LOGO_TOO_LARGE,
     MESSAGE_ERROR_SCHEDULE_INVALID,
     MESSAGE_ERROR_TURNSTILE_FAILED,
 )
 from core.constants.reserved_slugs import RESERVED_SLUGS, STRING_JSON
+from core.dependencies.rate_limit import (
+    check_unlock_failure_rate_limit,
+    record_unlock_failure,
+)
 from core.helpers.base import ensure_utc, extract_client_ip, extract_request_host, utc_now
-from core.helpers.security import hash_ip, sha256_hex
+from core.helpers.jwt import create_link_unlock_token, verify_link_unlock_token
+from core.helpers.security import hash_ip, hash_password, sha256_hex, verify_password
 from core.helpers.shortcode import generate_short_code, normalize_and_validate_alias
 from core.helpers.turnstile import verify_turnstile_token
-from core.helpers.url_validator import validate_and_normalize_url
+from core.helpers.url_validator import fetch_safe_url_metadata, validate_and_normalize_url
 from core.logging_config import Log
 from core.models import AbuseReport, CustomDomain, ShortUrl, User
 from core.redis import cache_delete_key, cache_get_json, cache_get_many_json, cache_set_json
@@ -75,12 +102,14 @@ from core.response import (
     APIForbidden,
     APIGone,
     APIInternalServerError,
+    APILocked,
     APINotFound,
     APIResponse,
 )
 
 MAX_SHORTCODE_ATTEMPTS = 5
 _SHORT_CODE_SYNTAX = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_LOGO_BYTES = 512 * 1024  # 512 KB
 
 
 def _escape_like(term: str) -> str:
@@ -139,6 +168,21 @@ async def create_short_link(
                 MESSAGE_ERROR_ALIAS_AUTH_REQUIRED,
                 error_code="ALIAS_AUTH_REQUIRED",
             )
+        if payload.password is not None:
+            raise APIForbidden(
+                MESSAGE_ERROR_PASSWORD_AUTH_REQUIRED,
+                error_code="PASSWORD_AUTH_REQUIRED",
+            )
+        if payload.is_one_time:
+            raise APIForbidden(
+                MESSAGE_ERROR_ONE_TIME_AUTH_REQUIRED,
+                error_code="ONE_TIME_AUTH_REQUIRED",
+            )
+        if payload.og_title or payload.og_description or payload.og_image_url:
+            raise APIForbidden(
+                MESSAGE_ERROR_OG_AUTH_REQUIRED,
+                error_code="OG_AUTH_REQUIRED",
+            )
         turnstile_ok = await verify_turnstile_token(payload.turnstile_token, client_ip)
         if not turnstile_ok:
             raise APIBadRequest(MESSAGE_ERROR_TURNSTILE_FAILED, error_code="TURNSTILE_FAILED")
@@ -171,6 +215,35 @@ async def create_short_link(
         require_future_expiry=True,
     )
 
+    # Password hashing and validation
+    password_hash: str | None = None
+    if payload.password is not None:
+        pwd = payload.password.strip()
+        if len(pwd) < 4 or len(pwd) > 128:
+            raise APIBadRequest(
+                MESSAGE_ERROR_LINK_PASSWORD_LENGTH,
+                error_code="INVALID_PASSWORD_LENGTH",
+            )
+        password_hash = hash_password(pwd)
+
+    # Validate OG image URL if provided
+    normalized_og_image: str | None = None
+    if payload.og_image_url is not None:
+        try:
+            normalized_og_image = await validate_and_normalize_url(
+                payload.og_image_url,
+                db=db,
+                redis_client=redis_client,
+            )
+        except Exception as exc:
+            raise APIBadRequest(
+                MESSAGE_ERROR_OG_IMAGE_INVALID,
+                error_code="INVALID_OG_IMAGE_URL",
+            ) from exc
+
+    # One-time links auto-set max_clicks = 1
+    max_clicks = 1 if payload.is_one_time else payload.max_clicks
+
     raw_claim_token: str | None = None
     claim_token_hash: str | None = None
     if current_user is None:
@@ -202,8 +275,14 @@ async def create_short_link(
             is_active=True,
             activates_at=activates_at,
             expires_at=expires_at,
-            max_clicks=payload.max_clicks,
+            max_clicks=max_clicks,
             claim_token_hash=claim_token_hash,
+            password_hash=password_hash,
+            password_version=0,
+            is_one_time=payload.is_one_time,
+            og_title=payload.og_title,
+            og_description=payload.og_description,
+            og_image_url=normalized_og_image,
         )
         db.add(link)
         try:
@@ -228,8 +307,14 @@ async def create_short_link(
                 is_active=True,
                 activates_at=activates_at,
                 expires_at=expires_at,
-                max_clicks=payload.max_clicks,
+                max_clicks=max_clicks,
                 claim_token_hash=claim_token_hash,
+                password_hash=password_hash,
+                password_version=0,
+                is_one_time=payload.is_one_time,
+                og_title=payload.og_title if current_user else None,
+                og_description=payload.og_description if current_user else None,
+                og_image_url=normalized_og_image if current_user else None,
             )
             db.add(attempt)
             try:
@@ -257,6 +342,8 @@ async def create_short_link(
             "short_code": link.short_code,
             "authenticated": current_user is not None,
             "domain_id": link.domain_id,
+            "has_password": bool(link.password_hash),
+            "is_one_time": link.is_one_time,
         },
     )
 
@@ -273,6 +360,11 @@ async def create_short_link(
         expires_at=link.expires_at,
         max_clicks=link.max_clicks,
         claim_token=raw_claim_token,
+        has_password=bool(link.password_hash),
+        is_one_time=link.is_one_time,
+        og_title=link.og_title,
+        og_description=link.og_description,
+        og_image_url=link.og_image_url,
         created_at=link.created_at,
     )
     return APIResponse(
@@ -298,9 +390,9 @@ async def list_user_links(
         escaped = f"%{_escape_like(search.strip())}%"
         filters.append(
             or_(
-                ShortUrl.short_code.ilike(escaped, escape="\\"),
-                ShortUrl.original_url.ilike(escaped, escape="\\"),
-                ShortUrl.title.ilike(escaped, escape="\\"),
+                ShortUrl.short_code.ilike(escaped),
+                ShortUrl.title.ilike(escaped),
+                ShortUrl.original_url.ilike(escaped),
             )
         )
 
@@ -324,83 +416,93 @@ async def list_user_links(
             ]
         )
     elif status_filter == "expired":
-        filters.append(
-            or_(
-                (ShortUrl.expires_at.is_not(None)) & (ShortUrl.expires_at <= now),
-                (ShortUrl.max_clicks.is_not(None)) & (ShortUrl.click_count >= ShortUrl.max_clicks),
-            )
+        filters.extend(
+            [
+                ShortUrl.expires_at.is_not(None),
+                ShortUrl.expires_at <= now,
+            ]
         )
 
-    total_col = func.count(ShortUrl.id).over().label("_total_count")
-    list_stmt = (
-        select(ShortUrl, CustomDomain.domain, total_col)
+    count_stmt = select(func.count(ShortUrl.id)).where(*filters)
+    total_count = int((await db.execute(count_stmt)).scalar() or 0)
+
+    stmt = (
+        select(ShortUrl, CustomDomain.domain)
         .outerjoin(
             CustomDomain,
-            (ShortUrl.domain_id == CustomDomain.id) & (CustomDomain.deleted.is_(False)),
+            (ShortUrl.domain_id == CustomDomain.id) & (CustomDomain.deleted.is_not(True)),
         )
         .where(*filters)
         .order_by(ShortUrl.created_at.desc(), ShortUrl.id.desc())
         .limit(limit)
         .offset(offset)
     )
-    rows = (await db.execute(list_stmt)).all()
-    if rows:
-        total = int(rows[0][2] or 0)
-    elif offset == 0:
-        total = 0
-    else:
-        count_stmt = select(func.count(ShortUrl.id)).where(*filters)
-        total = int((await db.execute(count_stmt)).scalar_one() or 0)
+    rows = (await db.execute(stmt)).all()
+    links = [serialize_short_url(link, domain_name=domain_name) for link, domain_name in rows]
 
-    payload = PaginatedLinksResponse(
-        items=[serialize_short_url(row[0], domain_name=row[1]) for row in rows],
-        total=total,
+    paginated = PaginatedLinksResponse(
+        items=links,
+        total=total_count,
         limit=limit,
         offset=offset,
+        has_more=(offset + len(links)) < total_count,
     )
     return APIResponse(
         message=MESSAGE_SUCCESS_LINKS_FETCHED,
-        data=payload.model_dump(mode=STRING_JSON),
+        data=paginated.model_dump(mode=STRING_JSON),
     )
 
 
 async def export_user_links_csv(db: AsyncSession, user_id: int) -> Response:
-    """Export all non-deleted links owned by user_id as formula-injection-safe CSV."""
+    """Export all non-deleted links owned by user_id as sanitized CSV."""
     stmt = (
-        select(ShortUrl)
-        .where(ShortUrl.user_id == user_id, ShortUrl.deleted.is_not(True))
-        .order_by(ShortUrl.created_at.desc(), ShortUrl.id.desc())
-        .limit(5000)
+        select(ShortUrl, CustomDomain.domain)
+        .outerjoin(
+            CustomDomain,
+            (ShortUrl.domain_id == CustomDomain.id) & (CustomDomain.deleted.is_not(True)),
+        )
+        .where(ShortUrl.user_id == user_id, ShortUrl.deleted.is_(False))
+        .order_by(ShortUrl.created_at.desc())
     )
-    links = (await db.execute(stmt)).scalars().all()
+    rows = (await db.execute(stmt)).all()
+    links = [serialize_short_url(link, domain_name=domain_name) for link, domain_name in rows]
+
     headers = [
         "short_code",
         "short_url",
         "original_url",
         "title",
+        "domain",
         "is_active",
+        "has_password",
+        "is_one_time",
+        "og_title",
         "click_count",
         "max_clicks",
         "activates_at",
         "expires_at",
         "created_at",
     ]
-    rows = [
+    csv_rows = [
         [
             link.short_code,
-            build_short_url(link.short_code),
+            link.short_url,
             link.original_url,
             link.title or "",
+            link.domain or "",
             link.is_active,
+            link.has_password,
+            link.is_one_time,
+            link.og_title or "",
             link.click_count,
             link.max_clicks if link.max_clicks is not None else "",
             link.activates_at.isoformat() if link.activates_at else "",
             link.expires_at.isoformat() if link.expires_at else "",
-            link.created_at.isoformat(),
+            link.created_at.isoformat() if link.created_at else "",
         ]
         for link in links
     ]
-    csv_bytes = render_csv_bytes(headers, rows)
+    csv_bytes = render_csv_bytes(headers, csv_rows)
     return Response(
         content=csv_bytes,
         media_type="text/csv; charset=utf-8",
@@ -477,10 +579,59 @@ async def update_user_link(
     link.activates_at = act
     link.expires_at = exp
 
-    if payload.clear_max_clicks:
-        link.max_clicks = None
-    elif payload.max_clicks is not None:
-        link.max_clicks = payload.max_clicks
+    # Password management
+    if payload.clear_password:
+        if link.password_hash is not None:
+            link.password_hash = None
+            link.password_version += 1
+    elif payload.password is not None:
+        pwd = payload.password.strip()
+        if len(pwd) < 4 or len(pwd) > 128:
+            raise APIBadRequest(
+                MESSAGE_ERROR_LINK_PASSWORD_LENGTH,
+                error_code="INVALID_PASSWORD_LENGTH",
+            )
+        link.password_hash = hash_password(pwd)
+        link.password_version += 1
+
+    # One-time link toggle
+    if payload.is_one_time is not None:
+        link.is_one_time = payload.is_one_time
+        if payload.is_one_time:
+            link.max_clicks = 1
+
+    # Max clicks management
+    if not link.is_one_time:
+        if payload.clear_max_clicks:
+            link.max_clicks = None
+        elif payload.max_clicks is not None:
+            link.max_clicks = payload.max_clicks
+
+    # OG fields management
+    if payload.clear_og_title:
+        link.og_title = None
+    elif payload.og_title is not None:
+        link.og_title = payload.og_title
+
+    if payload.clear_og_description:
+        link.og_description = None
+    elif payload.og_description is not None:
+        link.og_description = payload.og_description
+
+    if payload.clear_og_image_url:
+        link.og_image_url = None
+    elif payload.og_image_url is not None:
+        try:
+            link.og_image_url = await validate_and_normalize_url(
+                payload.og_image_url,
+                db=db,
+                redis_client=redis_client,
+            )
+        except Exception as exc:
+            raise APIBadRequest(
+                MESSAGE_ERROR_OG_IMAGE_INVALID,
+                error_code="INVALID_OG_IMAGE_URL",
+            ) from exc
 
     db.add(link)
     await db.commit()
@@ -606,30 +757,57 @@ async def submit_abuse_report(
     payload: AbuseReportRequest,
     client_ip: str,
 ) -> APIResponse:
-    """Record a public abuse/phishing report against a short code."""
+    """Record a public abuse report against a short code."""
     code = payload.short_code.strip()
     link_stmt = select(ShortUrl.id).where(
         ShortUrl.short_code == code,
         ShortUrl.deleted.is_not(True),
     )
-    short_url_id = (await db.execute(link_stmt)).scalar_one_or_none()
+    link_id = (await db.execute(link_stmt)).scalar_one_or_none()
+    if link_id is None:
+        raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
 
+    ip_digest = hash_ip(client_ip)
     report = AbuseReport(
-        short_url_id=short_url_id,
+        short_url_id=link_id,
         short_code=code,
         reason=payload.reason,
         details=payload.details,
-        reporter_ip_hash=hash_ip(client_ip),
-        status="open",
+        reporter_ip_hash=ip_digest,
     )
     db.add(report)
     await db.commit()
-    Log.warning("Abuse report submitted", extra={"short_code": code, "reason": payload.reason})
-    return APIResponse(
-        message=MESSAGE_SUCCESS_ABUSE_REPORTED,
-        data={"reported": True},
-        status_code=201,
-    )
+    Log.info("Abuse report submitted", extra={"short_code": code, "reason": payload.reason})
+    return APIResponse(message=MESSAGE_SUCCESS_ABUSE_REPORTED, data=None, status_code=201)
+
+
+async def _validate_logo_upload(logo_file: UploadFile | None) -> bytes | None:
+    """Validate uploaded QR center logo bytes (PNG/JPEG/WebP <= 512KB)."""
+    if logo_file is None:
+        return None
+
+    raw_bytes = await logo_file.read(_MAX_LOGO_BYTES + 1)
+    if len(raw_bytes) > _MAX_LOGO_BYTES:
+        raise APIBadRequest(
+            MESSAGE_ERROR_QR_LOGO_TOO_LARGE,
+            error_code="QR_LOGO_TOO_LARGE",
+        )
+
+    try:
+        img = Image.open(io.BytesIO(raw_bytes))
+        img.verify()
+        if img.format not in {"PNG", "JPEG", "WEBP"}:
+            raise APIBadRequest(
+                MESSAGE_ERROR_QR_LOGO_INVALID,
+                error_code="INVALID_QR_LOGO_FORMAT",
+            )
+    except (UnidentifiedImageError, Exception) as exc:
+        raise APIBadRequest(
+            MESSAGE_ERROR_QR_LOGO_INVALID,
+            error_code="INVALID_QR_LOGO",
+        ) from exc
+
+    return raw_bytes
 
 
 def _qr_file_response(
@@ -640,16 +818,19 @@ def _qr_file_response(
     fg_color: str = "#0F172A",
     bg_color: str = "#FFFFFF",
     ecc: QrEccLevel = "M",
+    preset_logo: QrPresetLogo = "none",
+    logo_bytes: bytes | None = None,
     custom_domain: str | None = None,
 ) -> Response:
-    """Render customized QR bytes into a hardened downloadable HTTP response."""
     content, media_type, filename = generate_qr_bytes(
         short_code,
         fmt,
-        box_size=size,
+        size=size,
         fg_color=fg_color,
         bg_color=bg_color,
         ecc=ecc,
+        preset_logo=preset_logo,
+        logo_bytes=logo_bytes,
         custom_domain=custom_domain,
     )
     return Response(
@@ -673,6 +854,8 @@ async def get_owned_link_qr(
     fg_color: str = "#0F172A",
     bg_color: str = "#FFFFFF",
     ecc: QrEccLevel = "M",
+    preset_logo: QrPresetLogo = "none",
+    logo_bytes: bytes | None = None,
 ) -> Response:
     """Generate customized downloadable QR code for an owned link."""
     link = await _get_owned_link_or_404(db, link_id, user_id)
@@ -688,6 +871,8 @@ async def get_owned_link_qr(
         fg_color=fg_color,
         bg_color=bg_color,
         ecc=ecc,
+        preset_logo=preset_logo,
+        logo_bytes=logo_bytes,
         custom_domain=domain_name,
     )
 
@@ -701,6 +886,8 @@ async def get_public_link_qr(
     fg_color: str = "#0F172A",
     bg_color: str = "#FFFFFF",
     ecc: QrEccLevel = "M",
+    preset_logo: QrPresetLogo = "none",
+    logo_bytes: bytes | None = None,
 ) -> Response:
     """Generate customized downloadable QR code for an active public short code."""
     if not _SHORT_CODE_SYNTAX.match(short_code) or short_code.lower() in RESERVED_SLUGS:
@@ -715,7 +902,6 @@ async def get_public_link_qr(
     if link is None:
         raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
 
-    # Finding 4: block public QR before activates_at, consistent with redirect behaviour.
     act = ensure_utc(link.activates_at)
     if act is not None and act > utc_now():
         raise APIGone(
@@ -746,6 +932,8 @@ async def get_public_link_qr(
         fg_color=fg_color,
         bg_color=bg_color,
         ecc=ecc,
+        preset_logo=preset_logo,
+        logo_bytes=logo_bytes,
     )
 
 
@@ -762,6 +950,12 @@ def _serialize_cache_entry(link: ShortUrl) -> dict[str, Any]:
         "activates_at": link.activates_at.isoformat() if link.activates_at else None,
         "expires_at": link.expires_at.isoformat() if link.expires_at else None,
         "max_clicks": link.max_clicks,
+        "password_hash": link.password_hash,
+        "password_version": link.password_version,
+        "is_one_time": link.is_one_time,
+        "og_title": link.og_title,
+        "og_description": link.og_description,
+        "og_image_url": link.og_image_url,
     }
 
 
@@ -778,11 +972,12 @@ async def resolve_and_redirect(
     db: AsyncSession,
     redis_client: Any,
     session_factory: async_sessionmaker[AsyncSession],
-) -> RedirectResponse:
-    """Resolve short code via Redis/DB, enforce schedules/limits, queue telemetry, and 302."""
+) -> Response:
+    """Resolve short code via Redis/DB, enforce bot/pwd/burn gates, queue telemetry, and 302."""
     if not _SHORT_CODE_SYNTAX.match(short_code) or short_code.lower() in RESERVED_SLUGS:
         raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
 
+    click_source = "qr" if request.query_params.get("s") == "qr" else "direct"
     host = extract_request_host(request)
     domain_id: int | None = None
     resolved_domain: str | None = None
@@ -851,6 +1046,12 @@ async def resolve_and_redirect(
         activates_at = _parse_iso_datetime(cached.get("activates_at"))
         expires_at = _parse_iso_datetime(cached.get("expires_at"))
         max_clicks = int(cached["max_clicks"]) if cached.get("max_clicks") is not None else None
+        password_hash = cached.get("password_hash")
+        password_version = int(cached.get("password_version") or 0)
+        is_one_time = bool(cached.get("is_one_time"))
+        og_title = cached.get("og_title")
+        og_description = cached.get("og_description")
+        og_image_url = cached.get("og_image_url")
     else:
         domain_cond = (
             ShortUrl.domain_id == domain_id
@@ -886,6 +1087,12 @@ async def resolve_and_redirect(
         activates_at = ensure_utc(link.activates_at)
         expires_at = ensure_utc(link.expires_at)
         max_clicks = link.max_clicks
+        password_hash = link.password_hash
+        password_version = link.password_version
+        is_one_time = link.is_one_time
+        og_title = link.og_title
+        og_description = link.og_description
+        og_image_url = link.og_image_url
 
         if is_active:
             ttl = compute_cache_ttl(expires_at)
@@ -915,12 +1122,63 @@ async def resolve_and_redirect(
             data={"reason": "expired"},
         )
 
+    if max_clicks is not None and cached is None and link.click_count >= max_clicks:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_LIMIT_REACHED,
+            error_code="LIMIT_REACHED",
+            data={"reason": "limit_reached"},
+        )
+
     if not original_url.lower().startswith(("http://", "https://")):
         raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="INVALID_DESTINATION")
 
+    # 1. Social Preview Bot Handling
+    user_agent = request.headers.get("User-Agent")
+    if is_social_preview_bot(user_agent):
+        has_custom_og = bool(og_title or og_description or og_image_url)
+        if has_custom_og or bool(password_hash) or is_one_time:
+            doc, media_type = render_og_html_response(
+                title=og_title or link_title or "SnipPulse Link",
+                description=og_description,
+                image_url=og_image_url,
+                short_url=build_short_url(short_code, custom_domain=resolved_domain),
+            )
+            return HTMLResponse(
+                content=doc,
+                media_type=media_type,
+                headers={"Cache-Control": "no-store"},
+            )
+        return RedirectResponse(
+            url=original_url,
+            status_code=302,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # 2. Password Gate Check
+    is_unlocked = False
+    if password_hash is not None:
+        cookie_name = f"link_unlock_{link_id}"
+        cookie_token = request.cookies.get(cookie_name)
+        if cookie_token and verify_link_unlock_token(cookie_token, link_id, password_version):
+            is_unlocked = True
+        else:
+            raise APILocked(
+                MESSAGE_ERROR_LINK_PASSWORD_REQUIRED,
+                error_code="PASSWORD_REQUIRED",
+                data={"reason": "password_required", "short_code": short_code},
+            )
+
+    # 3. One-Time / Burn Gate Check
+    if is_one_time and not is_unlocked:
+        raise APILocked(
+            "This is a one-time link requiring confirmation",
+            error_code="BURN_CONFIRMATION",
+            data={"reason": "burn_confirmation", "short_code": short_code},
+        )
+
+    # 4. Atomic Click Count & Limit Enforcement
     increment_in_background = True
     if max_clicks is not None:
-        # Atomic check-and-increment prevents concurrent redirects from exceeding max_clicks.
         atomic_stmt = (
             update(ShortUrl)
             .where(
@@ -946,7 +1204,7 @@ async def resolve_and_redirect(
             await cache_delete_key(redis_client, cache_key)
         increment_in_background = False
 
-    user_agent = request.headers.get("User-Agent")
+    # 5. Click Telemetry Queueing
     referer = request.headers.get("Referer")
     client_ip = extract_client_ip(request)
     raw_upstream_country = (
@@ -976,6 +1234,7 @@ async def resolve_and_redirect(
         cf_country=cf_country,
         x_country=x_country,
         increment_counter=increment_in_background,
+        source=click_source,
     )
     await publish_live_click(
         redis_client,
@@ -996,6 +1255,7 @@ async def resolve_and_redirect(
         cf_lon=cf_lon,
         x_lat=x_lat,
         x_lon=x_lon,
+        source=click_source,
         clicked_at=now,
     )
     if not queued:
@@ -1009,10 +1269,505 @@ async def resolve_and_redirect(
             cf_country,
             x_country,
             increment_in_background,
+            source=click_source,
         )
 
     return RedirectResponse(
         url=original_url,
         status_code=302,
         headers={"Cache-Control": "no-store"},
+    )
+
+
+async def get_link_gate_info(
+    short_code: str,
+    request: Request,
+    db: AsyncSession,
+    redis_client: Any = None,
+) -> APIResponse:
+    """Fetch public gate metadata (title/gate_type) for unlock & burn confirm screens."""
+    if not _SHORT_CODE_SYNTAX.match(short_code) or short_code.lower() in RESERVED_SLUGS:
+        raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
+
+    host = extract_request_host(request)
+    domain_id: int | None = None
+    if not is_primary_host(host):
+        dom_key = custom_domain_cache_key(host or "")
+        dom_cached = await cache_get_json(redis_client, dom_key)
+        if dom_cached is not None and not dom_cached.get("missing"):
+            domain_id = int(dom_cached["id"])
+        else:
+            dom_stmt = select(CustomDomain.id).where(
+                CustomDomain.domain == (host or "").lower(),
+                CustomDomain.is_verified.is_(True),
+                CustomDomain.is_active.is_(True),
+                CustomDomain.deleted.is_not(True),
+            )
+            did = (await db.execute(dom_stmt)).scalar_one_or_none()
+            if did:
+                domain_id = did
+
+    domain_cond = (
+        ShortUrl.domain_id == domain_id
+        if domain_id is not None
+        else ShortUrl.domain_id.is_(None)
+    )
+    stmt = select(ShortUrl).where(
+        ShortUrl.short_code == short_code,
+        domain_cond,
+        ShortUrl.deleted.is_not(True),
+    )
+    link = (await db.execute(stmt)).scalar_one_or_none()
+    if link is None:
+        raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
+
+    if not link.is_active:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_PAUSED,
+            error_code="PAUSED",
+            data={"reason": "paused"},
+        )
+
+    now = utc_now()
+    act = ensure_utc(link.activates_at)
+    if act is not None and act > now:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_SCHEDULED,
+            error_code="SCHEDULED",
+            data={"reason": "scheduled", "activates_at": act.isoformat()},
+        )
+
+    exp = ensure_utc(link.expires_at)
+    if exp is not None and exp <= now:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_EXPIRED,
+            error_code="EXPIRED",
+            data={"reason": "expired"},
+        )
+
+    if link.max_clicks is not None and link.click_count >= link.max_clicks:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_LIMIT_REACHED,
+            error_code="LIMIT_REACHED",
+            data={"reason": "limit_reached"},
+        )
+
+    if link.password_hash is not None:
+        gate_type = "password"
+    elif link.is_one_time:
+        gate_type = "burn"
+    else:
+        gate_type = "none"
+
+    return APIResponse(
+        message=MESSAGE_SUCCESS_GATE_INFO_FETCHED,
+        data={
+            "short_code": link.short_code,
+            "title": link.og_title or link.title or "Protected Link",
+            "gate_type": gate_type,
+        },
+    )
+
+
+async def unlock_protected_link(
+    short_code: str,
+    payload: LinkUnlockRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession,
+    redis_client: Any,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> APIResponse:
+    """Verify link passphrase with rate limiting, issue 1h unlock cookie, and redirect."""
+    if not _SHORT_CODE_SYNTAX.match(short_code) or short_code.lower() in RESERVED_SLUGS:
+        raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
+
+    client_ip = extract_client_ip(request)
+    await check_unlock_failure_rate_limit(
+        redis_client,
+        client_ip,
+        short_code,
+        max_failures=settings.RATE_LIMIT_UNLOCK_FAIL_PER_MIN,
+    )
+
+    host = extract_request_host(request)
+    domain_id: int | None = None
+    if not is_primary_host(host):
+        dom_key = custom_domain_cache_key(host or "")
+        dom_cached = await cache_get_json(redis_client, dom_key)
+        if dom_cached is not None and not dom_cached.get("missing"):
+            domain_id = int(dom_cached["id"])
+        else:
+            dom_stmt = select(CustomDomain.id).where(
+                CustomDomain.domain == (host or "").lower(),
+                CustomDomain.is_verified.is_(True),
+                CustomDomain.is_active.is_(True),
+                CustomDomain.deleted.is_not(True),
+            )
+            did = (await db.execute(dom_stmt)).scalar_one_or_none()
+            if did:
+                domain_id = did
+
+    domain_cond = (
+        ShortUrl.domain_id == domain_id
+        if domain_id is not None
+        else ShortUrl.domain_id.is_(None)
+    )
+    stmt = select(ShortUrl).where(
+        ShortUrl.short_code == short_code,
+        domain_cond,
+        ShortUrl.deleted.is_not(True),
+    )
+    link = (await db.execute(stmt)).scalar_one_or_none()
+    if link is None:
+        raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
+
+    if not link.is_active:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_PAUSED,
+            error_code="PAUSED",
+            data={"reason": "paused"},
+        )
+
+    now = utc_now()
+    act = ensure_utc(link.activates_at)
+    if act is not None and act > now:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_SCHEDULED,
+            error_code="SCHEDULED",
+            data={"reason": "scheduled", "activates_at": act.isoformat()},
+        )
+
+    exp = ensure_utc(link.expires_at)
+    if exp is not None and exp <= now:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_EXPIRED,
+            error_code="EXPIRED",
+            data={"reason": "expired"},
+        )
+
+    if link.password_hash is None:
+        raise APIBadRequest(
+            "This link does not require a password",
+            error_code="NOT_PASSWORD_PROTECTED",
+        )
+
+    if not verify_password(payload.password, link.password_hash):
+        await record_unlock_failure(redis_client, client_ip, short_code)
+        raise APIBadRequest(
+            MESSAGE_ERROR_LINK_PASSWORD_INVALID,
+            error_code="INVALID_PASSWORD",
+        )
+
+    cache_key = link_cache_key(link.short_code, domain_id=link.domain_id)
+    increment_in_background = True
+    if link.max_clicks is not None:
+        atomic_stmt = (
+            update(ShortUrl)
+            .where(
+                ShortUrl.id == link.id,
+                ShortUrl.deleted.is_not(True),
+                ShortUrl.is_active.is_(True),
+                ShortUrl.click_count < link.max_clicks,
+            )
+            .values(click_count=ShortUrl.click_count + 1, last_clicked_at=now)
+            .returning(ShortUrl.click_count)
+        )
+        new_count = (await db.execute(atomic_stmt)).scalar_one_or_none()
+        if new_count is None:
+            await db.rollback()
+            await cache_delete_key(redis_client, cache_key)
+            raise APIGone(
+                MESSAGE_ERROR_LINK_LIMIT_REACHED,
+                error_code="LIMIT_REACHED",
+                data={"reason": "limit_reached"},
+            )
+        await db.commit()
+        if int(new_count) >= link.max_clicks:
+            await cache_delete_key(redis_client, cache_key)
+        increment_in_background = False
+
+    # Issue 1-hour signed HttpOnly unlock cookie bound to password_version
+    token = create_link_unlock_token(
+        link.id,
+        link.password_version,
+        ttl_seconds=settings.LINK_UNLOCK_COOKIE_EXPIRE_SECONDS,
+    )
+
+    # Queue click telemetry with source attribution
+    user_agent = request.headers.get("User-Agent")
+    referer = request.headers.get("Referer")
+    raw_upstream_country = (
+        request.headers.get("X-Vercel-IP-Country") or request.headers.get("X-Country-Code")
+    )
+    has_valid_upstream_geo = bool(
+        raw_upstream_country
+        and len(raw_upstream_country.strip()) == 2
+        and raw_upstream_country.strip().isalpha()
+        and raw_upstream_country.strip().upper() not in {"XX", "T1"}
+    )
+    cf_country = None if has_valid_upstream_geo else request.headers.get("CF-IPCountry")
+    x_country = raw_upstream_country if has_valid_upstream_geo else None
+    cf_city = None if has_valid_upstream_geo else request.headers.get("CF-IPCity")
+    cf_lat = None if has_valid_upstream_geo else request.headers.get("CF-IPLatitude")
+    cf_lon = None if has_valid_upstream_geo else request.headers.get("CF-IPLongitude")
+    x_city = request.headers.get("X-Vercel-IP-City") or request.headers.get("X-Geo-City")
+    x_lat = request.headers.get("X-Vercel-IP-Latitude") or request.headers.get("X-Geo-Lat")
+    x_lon = request.headers.get("X-Vercel-IP-Longitude") or request.headers.get("X-Geo-Lon")
+
+    queued = await enqueue_click_event(
+        redis_client,
+        short_url_id=link.id,
+        user_agent=user_agent,
+        referer=referer,
+        client_ip=client_ip,
+        cf_country=cf_country,
+        x_country=x_country,
+        increment_counter=increment_in_background,
+        source=payload.source,
+    )
+    await publish_live_click(
+        redis_client,
+        owner_user_id=link.user_id,
+        short_url_id=link.id,
+        short_code=link.short_code,
+        domain_id=link.domain_id,
+        domain=None,
+        title=link.title,
+        user_agent=user_agent,
+        referer=referer,
+        client_ip=client_ip,
+        cf_country=cf_country,
+        x_country=x_country,
+        cf_city=cf_city,
+        x_city=x_city,
+        cf_lat=cf_lat,
+        cf_lon=cf_lon,
+        x_lat=x_lat,
+        x_lon=x_lon,
+        source=payload.source,
+        clicked_at=now,
+    )
+    if not queued:
+        background_tasks.add_task(
+            record_click,
+            session_factory,
+            link.id,
+            user_agent,
+            referer,
+            client_ip,
+            cf_country,
+            x_country,
+            increment_in_background,
+            source=payload.source,
+        )
+
+    api_response = APIResponse(
+        message=MESSAGE_SUCCESS_LINK_UNLOCKED,
+        data={"redirect_url": link.original_url},
+    )
+    api_response.set_cookie(
+        key=f"link_unlock_{link.id}",
+        value=token,
+        max_age=settings.LINK_UNLOCK_COOKIE_EXPIRE_SECONDS,
+        httponly=True,
+        samesite="lax",
+        secure=settings.cookie_secure,
+    )
+    return api_response
+
+
+async def consume_one_time_link(
+    short_code: str,
+    payload: LinkConsumeRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+    db: AsyncSession,
+    redis_client: Any,
+    session_factory: async_sessionmaker[AsyncSession],
+) -> APIResponse:
+    """Burn and consume a one-time link, incrementing click count to 1 and redirecting."""
+    if not _SHORT_CODE_SYNTAX.match(short_code) or short_code.lower() in RESERVED_SLUGS:
+        raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
+
+    host = extract_request_host(request)
+    domain_id: int | None = None
+    if not is_primary_host(host):
+        dom_key = custom_domain_cache_key(host or "")
+        dom_cached = await cache_get_json(redis_client, dom_key)
+        if dom_cached is not None and not dom_cached.get("missing"):
+            domain_id = int(dom_cached["id"])
+        else:
+            dom_stmt = select(CustomDomain.id).where(
+                CustomDomain.domain == (host or "").lower(),
+                CustomDomain.is_verified.is_(True),
+                CustomDomain.is_active.is_(True),
+                CustomDomain.deleted.is_not(True),
+            )
+            did = (await db.execute(dom_stmt)).scalar_one_or_none()
+            if did:
+                domain_id = did
+
+    domain_cond = (
+        ShortUrl.domain_id == domain_id
+        if domain_id is not None
+        else ShortUrl.domain_id.is_(None)
+    )
+    stmt = select(ShortUrl).where(
+        ShortUrl.short_code == short_code,
+        domain_cond,
+        ShortUrl.deleted.is_not(True),
+    )
+    link = (await db.execute(stmt)).scalar_one_or_none()
+    if link is None:
+        raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
+
+    if not link.is_active:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_PAUSED,
+            error_code="PAUSED",
+            data={"reason": "paused"},
+        )
+
+    now = utc_now()
+    act = ensure_utc(link.activates_at)
+    if act is not None and act > now:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_SCHEDULED,
+            error_code="SCHEDULED",
+            data={"reason": "scheduled", "activates_at": act.isoformat()},
+        )
+
+    exp = ensure_utc(link.expires_at)
+    if exp is not None and exp <= now:
+        raise APIGone(
+            MESSAGE_ERROR_LINK_EXPIRED,
+            error_code="EXPIRED",
+            data={"reason": "expired"},
+        )
+
+    if link.password_hash is not None:
+        raise APIBadRequest(
+            "Password-protected link must be unlocked through the unlock endpoint",
+            error_code="PASSWORD_REQUIRED",
+        )
+
+    if not link.is_one_time:
+        raise APIBadRequest("This is not a one-time link", error_code="NOT_ONE_TIME")
+
+    cache_key = link_cache_key(link.short_code, domain_id=link.domain_id)
+    max_cap = link.max_clicks or 1
+    atomic_stmt = (
+        update(ShortUrl)
+        .where(
+            ShortUrl.id == link.id,
+            ShortUrl.deleted.is_not(True),
+            ShortUrl.is_active.is_(True),
+            ShortUrl.click_count < max_cap,
+        )
+        .values(click_count=ShortUrl.click_count + 1, last_clicked_at=now)
+        .returning(ShortUrl.click_count)
+    )
+    new_count = (await db.execute(atomic_stmt)).scalar_one_or_none()
+    if new_count is None:
+        await db.rollback()
+        await cache_delete_key(redis_client, cache_key)
+        raise APIGone(
+            MESSAGE_ERROR_LINK_LIMIT_REACHED,
+            error_code="LIMIT_REACHED",
+            data={"reason": "limit_reached"},
+        )
+    await db.commit()
+    await cache_delete_key(redis_client, cache_key)
+
+    # Queue click telemetry
+    user_agent = request.headers.get("User-Agent")
+    referer = request.headers.get("Referer")
+    client_ip = extract_client_ip(request)
+    raw_upstream_country = (
+        request.headers.get("X-Vercel-IP-Country") or request.headers.get("X-Country-Code")
+    )
+    has_valid_upstream_geo = bool(
+        raw_upstream_country
+        and len(raw_upstream_country.strip()) == 2
+        and raw_upstream_country.strip().isalpha()
+        and raw_upstream_country.strip().upper() not in {"XX", "T1"}
+    )
+    cf_country = None if has_valid_upstream_geo else request.headers.get("CF-IPCountry")
+    x_country = raw_upstream_country if has_valid_upstream_geo else None
+    cf_city = None if has_valid_upstream_geo else request.headers.get("CF-IPCity")
+    cf_lat = None if has_valid_upstream_geo else request.headers.get("CF-IPLatitude")
+    cf_lon = None if has_valid_upstream_geo else request.headers.get("CF-IPLongitude")
+    x_city = request.headers.get("X-Vercel-IP-City") or request.headers.get("X-Geo-City")
+    x_lat = request.headers.get("X-Vercel-IP-Latitude") or request.headers.get("X-Geo-Lat")
+    x_lon = request.headers.get("X-Vercel-IP-Longitude") or request.headers.get("X-Geo-Lon")
+
+    queued = await enqueue_click_event(
+        redis_client,
+        short_url_id=link.id,
+        user_agent=user_agent,
+        referer=referer,
+        client_ip=client_ip,
+        cf_country=cf_country,
+        x_country=x_country,
+        increment_counter=False,
+        source=payload.source,
+    )
+    await publish_live_click(
+        redis_client,
+        owner_user_id=link.user_id,
+        short_url_id=link.id,
+        short_code=link.short_code,
+        domain_id=link.domain_id,
+        domain=None,
+        title=link.title,
+        user_agent=user_agent,
+        referer=referer,
+        client_ip=client_ip,
+        cf_country=cf_country,
+        x_country=x_country,
+        cf_city=cf_city,
+        x_city=x_city,
+        cf_lat=cf_lat,
+        cf_lon=cf_lon,
+        x_lat=x_lat,
+        x_lon=x_lon,
+        source=payload.source,
+        clicked_at=now,
+    )
+    if not queued:
+        background_tasks.add_task(
+            record_click,
+            session_factory,
+            link.id,
+            user_agent,
+            referer,
+            client_ip,
+            cf_country,
+            x_country,
+            False,
+            source=payload.source,
+        )
+
+    return APIResponse(
+        message=MESSAGE_SUCCESS_LINK_CONSUMED,
+        data={"redirect_url": link.original_url},
+    )
+
+
+async def fetch_link_metadata(
+    payload: FetchMetadataRequest,
+    db: AsyncSession,
+    redis_client: Any = None,
+) -> APIResponse:
+    """Safely fetch Open Graph metadata (title/desc/image) for a given target URL."""
+    meta = await fetch_safe_url_metadata(payload.url, db=db, redis_client=redis_client)
+    response_model = UrlMetadataResponse(
+        og_title=meta.get("og_title"),
+        og_description=meta.get("og_description"),
+        og_image_url=meta.get("og_image_url"),
+    )
+    return APIResponse(
+        message=MESSAGE_SUCCESS_METADATA_FETCHED,
+        data=response_model.model_dump(mode=STRING_JSON),
     )

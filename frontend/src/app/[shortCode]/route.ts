@@ -28,9 +28,14 @@ export async function GET(
   }
 
   const backendBase = process.env.BACKEND_INTERNAL_URL || 'http://127.0.0.1:8000'
-  const targetBackendUrl = `${backendBase.replace(/\/+$/, '')}/${encodeURIComponent(shortCode)}`
+  const sQuery = request.nextUrl.searchParams.get('s')
+  const sParam = sQuery ? `?s=${encodeURIComponent(sQuery)}` : ''
+  const targetBackendUrl = `${backendBase.replace(/\/+$/, '')}/${encodeURIComponent(shortCode)}${sParam}`
 
   const forwardHeaders = new Headers()
+  const cookieHeader = request.headers.get('cookie')
+  if (cookieHeader) forwardHeaders.set('cookie', cookieHeader)
+
   const copyKeys = [
     'user-agent',
     'referer',
@@ -129,17 +134,57 @@ export async function GET(
       signal: AbortSignal.timeout(8000)
     })
 
+    if (backendRes.status === 200) {
+      const contentType = backendRes.headers.get('content-type') || ''
+      if (contentType.includes('text/html')) {
+        const html = await backendRes.text()
+        return new NextResponse(html, {
+          status: 200,
+          headers: {
+            'Content-Type': contentType,
+            'Cache-Control': 'no-store, must-revalidate',
+            'X-Content-Type-Options': 'nosniff'
+          }
+        })
+      }
+    }
+
     if (backendRes.status === 302) {
       const location = backendRes.headers.get('location')
       if (location && isSafeHttpUrl(location)) {
+        const resHeaders = new Headers({
+          Location: location,
+          'Cache-Control': 'no-store, must-revalidate',
+          Pragma: 'no-cache'
+        })
+        const setCookie = backendRes.headers.get('set-cookie')
+        if (setCookie) resHeaders.set('set-cookie', setCookie)
+
         return new NextResponse(null, {
           status: 302,
-          headers: {
-            Location: location,
-            'Cache-Control': 'no-store, must-revalidate',
-            Pragma: 'no-cache'
-          }
+          headers: resHeaders
         })
+      }
+    }
+
+    if (backendRes.status === 423) {
+      const payload = (await backendRes.json().catch(() => null)) as {
+        data?: { reason?: string; short_code?: string }
+      } | null
+      const reason = payload?.data?.reason
+      const sSuffix = sQuery ? `&s=${encodeURIComponent(sQuery)}` : ''
+
+      if (reason === 'password_required') {
+        return NextResponse.redirect(
+          new URL(`/unlock?code=${encodeURIComponent(shortCode)}${sSuffix}`, request.url),
+          302
+        )
+      }
+      if (reason === 'burn_confirmation') {
+        return NextResponse.redirect(
+          new URL(`/burn-confirm?code=${encodeURIComponent(shortCode)}${sSuffix}`, request.url),
+          302
+        )
       }
     }
 

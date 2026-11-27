@@ -107,15 +107,27 @@ def extract_referrer_domain(referer: str | None) -> str | None:
 def fill_daily_series(
     start_day: date,
     end_day: date,
-    counts_by_day: dict[str, tuple[int, int]],
+    counts_by_day: dict[str, tuple[int, ...]],
 ) -> list[DailyClickPoint]:
     """Generate a continuous daily series filling zero-click days cleanly."""
     series: list[DailyClickPoint] = []
     cursor = start_day
     while cursor <= end_day:
         key = cursor.isoformat()
-        clicks, unique_count = counts_by_day.get(key, (0, 0))
-        series.append(DailyClickPoint(date=key, clicks=clicks, unique_visitors=unique_count))
+        tup = counts_by_day.get(key, (0, 0))
+        clicks = tup[0]
+        unique_count = tup[1]
+        qr_count = tup[2] if len(tup) > 2 else 0
+        direct_count = tup[3] if len(tup) > 3 else max(0, clicks - qr_count)
+        series.append(
+            DailyClickPoint(
+                date=key,
+                clicks=clicks,
+                unique_visitors=unique_count,
+                qr_clicks=qr_count,
+                direct_clicks=direct_count,
+            )
+        )
         cursor += timedelta(days=1)
     return series
 

@@ -9,6 +9,11 @@ export interface CreateLinkPayload {
   expires_at?: string
   max_clicks?: number
   turnstile_token?: string
+  password?: string
+  is_one_time?: boolean
+  og_title?: string
+  og_description?: string
+  og_image_url?: string
 }
 
 export interface UpdateLinkPayload {
@@ -21,6 +26,15 @@ export interface UpdateLinkPayload {
   clear_expires_at?: boolean
   max_clicks?: number
   clear_max_clicks?: boolean
+  password?: string
+  clear_password?: boolean
+  is_one_time?: boolean
+  og_title?: string
+  clear_og_title?: boolean
+  og_description?: string
+  clear_og_description?: boolean
+  og_image_url?: string
+  clear_og_image_url?: boolean
 }
 
 export interface CreatedLinkResult {
@@ -36,6 +50,11 @@ export interface CreatedLinkResult {
   expires_at: string | null
   max_clicks: number | null
   claim_token: string | null
+  has_password: boolean
+  is_one_time: boolean
+  og_title: string | null
+  og_description: string | null
+  og_image_url: string | null
   created_at: string
 }
 
@@ -54,6 +73,11 @@ export interface ShortUrlItem {
   max_clicks: number | null
   click_count: number
   last_clicked_at: string | null
+  has_password: boolean
+  is_one_time: boolean
+  og_title: string | null
+  og_description: string | null
+  og_image_url: string | null
   created_at: string
   updated_at: string
 }
@@ -91,3 +115,31 @@ export interface BulkLinksResult {
   action: BulkLinkAction
   updated_count: number
 }
+
+export interface GateInfoResult {
+  short_code: string
+  title: string | null
+  gate_type: 'password' | 'burn' | 'none'
+}
+
+export interface UnlockLinkPayload {
+  password: string
+  source?: 'direct' | 'qr'
+}
+
+export interface ConsumeLinkPayload {
+  source?: 'direct' | 'qr'
+}
+
+export interface RedirectResult {
+  redirect_url: string
+}
+
+export interface UrlMetadataResult {
+  og_title: string | null
+  og_description: string | null
+  og_image_url: string | null
+}
+
+export type QrPresetLogo = 'none' | 'snippulse' | 'sparkles' | 'shopping_bag' | 'shield'
+

@@ -8,6 +8,8 @@ export interface DailyClickPoint {
   date: string
   clicks: number
   unique_visitors: number
+  qr_clicks?: number
+  direct_clicks?: number
 }
 
 export interface BreakdownItem {
@@ -50,6 +52,7 @@ export interface LinkAnalyticsResult {
   unique_visitors: number
   daily_series: DailyClickPoint[]
   top_referrers: BreakdownItem[]
+  sources?: BreakdownItem[]
   browsers: BreakdownItem[]
   operating_systems: BreakdownItem[]
   devices: BreakdownItem[]
@@ -70,6 +73,7 @@ export interface LiveClickEvent {
   os: string
   device_type: string
   referrer_domain: string | null
+  source?: string
   clicked_at: string
 }
 

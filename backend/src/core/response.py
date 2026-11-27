@@ -103,6 +103,23 @@ class APIGone(APIError):
         super().__init__(message, status.HTTP_410_GONE, error_code, data)
 
 
+class APILocked(APIError):
+    def __init__(
+        self,
+        message: str,
+        error_code: str = "LOCKED",
+        data: Any = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(
+            message=message,
+            status_code=423,
+            error_code=error_code,
+            data=data,
+            headers=headers or {"Cache-Control": "no-store"},
+        )
+
+
 class APIRateLimit(APIError):
     def __init__(
         self,
