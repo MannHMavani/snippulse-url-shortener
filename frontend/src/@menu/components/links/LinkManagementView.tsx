@@ -36,7 +36,7 @@ import Typography from '@mui/material/Typography'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { extractApiErrorMessage } from '@/api/api'
-import { claimAnonymousLinksAction } from '@/api-actions/linkActions'
+import { claimAnonymousLinksAction, downloadBulkQrZipAction } from '@/api-actions/linkActions'
 import { useDebounce } from '@/hooks/useDebounce'
 import {
   computeLinkStatus,
@@ -49,9 +49,10 @@ import type { GuestRecentLink } from '@/utils/guestLinks'
 import { isSafeHttpUrl, truncateDisplayUrl } from '@/utils/urlUtils'
 import { useToast } from '@core/hooks/useToast'
 import AnalyticsOverviewView from '@menu/components/analytics/AnalyticsOverviewView'
+import BulkImportCsvModal from '@menu/components/links/BulkImportCsvModal'
 import CreateEditLinkModal from '@menu/components/links/CreateEditLinkModal'
 import DeleteLinkDialog from '@menu/components/links/DeleteLinkDialog'
-import { useLinkMutations, useLinksList } from '@menu/components/links/hooks/useLinks'
+import { useLinkMutations, useLinksList, useTagsList } from '@menu/components/links/hooks/useLinks'
 import type {
   BulkLinkAction,
   LinkStatusFilter,
@@ -80,9 +81,13 @@ export default function LinkManagementView() {
   const [searchRaw, setSearchRaw] = useState('')
   const debouncedSearch = useDebounce(searchRaw, 350)
   const [statusFilter, setStatusFilter] = useState<LinkStatusFilter>('all')
+  const [tagFilter, setTagFilter] = useState<string>('')
+  const { data: availableTags } = useTagsList(true)
 
   const [selectedIds, setSelectedIds] = useState<number[]>([])
   const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false)
+  const [importModalOpen, setImportModalOpen] = useState(false)
+  const [exportingZip, setExportingZip] = useState(false)
   const [copiedLinkId, setCopiedLinkId] = useState<number | null>(null)
 
   const [createModalOpen, setCreateModalOpen] = useState(false)
@@ -156,7 +161,8 @@ export default function LinkManagementView() {
     limit: pageSize,
     offset: (page - 1) * pageSize,
     search: debouncedSearch.trim(),
-    status: statusFilter
+    status: statusFilter,
+    tag: tagFilter || undefined
   })
 
   const pageItemIds = useMemo(() => (data?.items ?? []).map(item => item.id), [data?.items])
@@ -267,6 +273,13 @@ export default function LinkManagementView() {
         </Box>
         <Box className='flex flex-wrap items-center gap-2'>
           <Button
+            variant='outlined'
+            onClick={() => setImportModalOpen(true)}
+            startIcon={<Icon icon='tabler:file-upload' width={18} />}
+          >
+            Import CSV
+          </Button>
+          <Button
             component='a'
             href='/api/v1/links/export'
             download='snippulse-links.csv'
@@ -348,6 +361,25 @@ export default function LinkManagementView() {
                 <MenuItem value='paused'>Paused</MenuItem>
                 <MenuItem value='expired'>Expired / Capped</MenuItem>
               </Select>
+              {availableTags && availableTags.length > 0 && (
+                <Select
+                  size='small'
+                  displayEmpty
+                  value={tagFilter}
+                  onChange={e => {
+                    setTagFilter(e.target.value)
+                    setPage(1)
+                  }}
+                  sx={{ width: { xs: '100%', sm: 170 } }}
+                >
+                  <MenuItem value=''>All Campaigns</MenuItem>
+                  {availableTags.map(t => (
+                    <MenuItem key={t.id} value={t.name}>
+                      #{t.name}
+                    </MenuItem>
+                  ))}
+                </Select>
+              )}
             </Box>
 
             <Typography variant='caption' color='text.secondary' className='tabular-nums'>
@@ -381,6 +413,39 @@ export default function LinkManagementView() {
                   startIcon={<Icon icon='tabler:play' width={15} />}
                 >
                   Resume
+                </Button>
+                <Button
+                  size='small'
+                  variant='outlined'
+                  color='secondary'
+                  disabled={exportingZip}
+                  onClick={async () => {
+                    setExportingZip(true)
+                    try {
+                      const blob = await downloadBulkQrZipAction({
+                        link_ids: selectedIds,
+                        format: 'png',
+                        size: 10,
+                        preset_logo: 'snippulse'
+                      })
+                      const url = URL.createObjectURL(blob)
+                      const a = document.createElement('a')
+                      a.href = url
+                      a.download = 'snippulse-qrcodes.zip'
+                      document.body.appendChild(a)
+                      a.click()
+                      document.body.removeChild(a)
+                      URL.revokeObjectURL(url)
+                      showToast('QR ZIP archive downloaded.', 'success')
+                    } catch (err) {
+                      showToast(extractApiErrorMessage(err, 'Failed to export QR ZIP.'), 'error')
+                    } finally {
+                      setExportingZip(false)
+                    }
+                  }}
+                  startIcon={<Icon icon='tabler:file-zip' width={15} />}
+                >
+                  {exportingZip ? 'Exporting...' : 'Export QRs (.zip)'}
                 </Button>
                 <Button
                   size='small'
@@ -530,6 +595,38 @@ export default function LinkManagementView() {
                                   sx={{ height: 20, fontSize: '0.68rem' }}
                                 />
                               )}
+                              {link.routing_mode === 'smart' && (
+                                <Chip
+                                  icon={<Icon icon='tabler:route' width={11} />}
+                                  label='Smart'
+                                  size='small'
+                                  color='secondary'
+                                  variant='outlined'
+                                  sx={{ height: 20, fontSize: '0.68rem' }}
+                                />
+                              )}
+                              {link.routing_mode === 'ab_test' && (
+                                <Chip
+                                  icon={<Icon icon='tabler:git-fork' width={11} />}
+                                  label='A/B'
+                                  size='small'
+                                  color='secondary'
+                                  variant='outlined'
+                                  sx={{ height: 20, fontSize: '0.68rem' }}
+                                />
+                              )}
+                              {(link.tags || []).map(t => (
+                                <Chip
+                                  key={t.id}
+                                  label={`#${t.name}`}
+                                  size='small'
+                                  onClick={() => {
+                                    setTagFilter(t.name)
+                                    setPage(1)
+                                  }}
+                                  sx={{ height: 20, fontSize: '0.68rem' }}
+                                />
+                              ))}
                             </Box>
                             {link.title && (
                               <Typography variant='caption' color='text.secondary' noWrap>
@@ -838,6 +935,11 @@ export default function LinkManagementView() {
           linkId={qrItem.id}
         />
       )}
+
+      <BulkImportCsvModal
+        open={importModalOpen}
+        onClose={() => setImportModalOpen(false)}
+      />
     </Box>
   )
 }

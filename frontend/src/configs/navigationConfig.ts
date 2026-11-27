@@ -19,6 +19,12 @@ export const navigationItems: NavItem[] = [
     requiresAuth: true
   },
   {
+    label: 'Campaigns',
+    href: '/dashboard/campaigns',
+    icon: 'tabler:tags',
+    requiresAuth: true
+  },
+  {
     label: 'Custom Domains',
     href: '/dashboard/domains',
     icon: 'tabler:world-www',

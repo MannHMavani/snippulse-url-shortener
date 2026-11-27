@@ -5,6 +5,7 @@ import type { FormEvent } from 'react'
 
 import { Icon } from '@iconify/react/offline'
 import Alert from '@mui/material/Alert'
+import Autocomplete from '@mui/material/Autocomplete'
 import Box from '@mui/material/Box'
 import Button from '@mui/material/Button'
 import Chip from '@mui/material/Chip'
@@ -22,6 +23,8 @@ import MenuItem from '@mui/material/MenuItem'
 import Select from '@mui/material/Select'
 import Switch from '@mui/material/Switch'
 import TextField from '@mui/material/TextField'
+import ToggleButton from '@mui/material/ToggleButton'
+import ToggleButtonGroup from '@mui/material/ToggleButtonGroup'
 import Typography from '@mui/material/Typography'
 
 import { fetchUrlMetadataAction } from '@/api-actions/linkActions'
@@ -30,8 +33,13 @@ import { appendUtmParams, validateClientUrl } from '@/utils/urlUtils'
 import DateTimePickerField from '@core/components/DateTimePickerField'
 import { useToast } from '@core/hooks/useToast'
 import { useCustomDomainsList } from '@menu/components/domains/hooks/useCustomDomains'
-import { useLinkMutations } from '@menu/components/links/hooks/useLinks'
-import type { ShortUrlItem } from '@menu/components/links/types/linkTypes'
+import { useLinkMutations, useTagsList } from '@menu/components/links/hooks/useLinks'
+import type {
+  AbVariantItem,
+  RoutingMode,
+  RoutingRuleItem,
+  ShortUrlItem
+} from '@menu/components/links/types/linkTypes'
 
 interface CreateEditLinkModalProps {
   open: boolean
@@ -47,6 +55,10 @@ function toDatetimeLocalValue(iso: string | null): string {
   return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`
 }
 
+const COUNTRY_OPTIONS = ['IN', 'US', 'GB', 'CA', 'AU', 'DE', 'FR', 'SG', 'JP', 'AE']
+const OS_OPTIONS = ['iOS', 'Android', 'Windows', 'Mac OS X', 'Linux']
+const DEVICE_OPTIONS = ['Mobile', 'Tablet', 'Desktop']
+
 export default function CreateEditLinkModal({
   open,
   onClose,
@@ -55,6 +67,7 @@ export default function CreateEditLinkModal({
   const { showToast } = useToast()
   const { createMutation, updateMutation } = useLinkMutations()
   const { data: customDomains } = useCustomDomainsList(true, { enabled: open && !editingLink })
+  const { data: existingTags } = useTagsList(open)
 
   const [domainId, setDomainId] = useState<number | ''>('')
   const [originalUrl, setOriginalUrl] = useState('')
@@ -84,6 +97,16 @@ export default function CreateEditLinkModal({
   const [ogDescription, setOgDescription] = useState('')
   const [ogImageUrl, setOgImageUrl] = useState('')
   const [fetchingMetadata, setFetchingMetadata] = useState(false)
+
+  // Tier 2: Routing Mode, Smart Rules, A/B Split Variants & Campaign Tags
+  const [showRouting, setShowRouting] = useState(false)
+  const [routingMode, setRoutingMode] = useState<RoutingMode>('standard')
+  const [routingRules, setRoutingRules] = useState<RoutingRuleItem[]>([])
+  const [abVariants, setAbVariants] = useState<AbVariantItem[]>([
+    { label: 'Variant A', weight: 50, target_url: '' },
+    { label: 'Variant B', weight: 50, target_url: '' }
+  ])
+  const [tags, setTags] = useState<string[]>([])
 
   const [formError, setFormError] = useState<string | null>(null)
 
@@ -115,6 +138,20 @@ export default function CreateEditLinkModal({
       setOgImageUrl(editingLink.og_image_url || '')
       setShowSecurity(Boolean(editingLink.has_password || editingLink.is_one_time))
       setShowSocial(Boolean(editingLink.og_title || editingLink.og_description || editingLink.og_image_url))
+
+      const mode = editingLink.routing_mode || 'standard'
+      setRoutingMode(mode)
+      setShowRouting(mode !== 'standard')
+      setRoutingRules(editingLink.routing_rules ? [...editingLink.routing_rules] : [])
+      setAbVariants(
+        editingLink.ab_variants && editingLink.ab_variants.length >= 2
+          ? [...editingLink.ab_variants]
+          : [
+              { label: 'Variant A', weight: 50, target_url: editingLink.original_url },
+              { label: 'Variant B', weight: 50, target_url: '' }
+            ]
+      )
+      setTags((editingLink.tags || []).map(t => t.name))
     } else {
       setDomainId('')
       setOriginalUrl('')
@@ -135,6 +172,14 @@ export default function CreateEditLinkModal({
       setOgImageUrl('')
       setShowSecurity(false)
       setShowSocial(false)
+      setRoutingMode('standard')
+      setShowRouting(false)
+      setRoutingRules([])
+      setAbVariants([
+        { label: 'Variant A', weight: 50, target_url: '' },
+        { label: 'Variant B', weight: 50, target_url: '' }
+      ])
+      setTags([])
     }
   }, [open, editingLink])
 
@@ -182,6 +227,51 @@ export default function CreateEditLinkModal({
       return
     }
 
+    if (routingMode === 'smart') {
+      if (routingRules.length === 0) {
+        setFormError('Add at least one Smart Routing rule or switch back to Standard mode.')
+        return
+      }
+      for (const r of routingRules) {
+        if (!r.label.trim()) {
+          setFormError('Every Smart Routing rule requires a label.')
+          return
+        }
+        if (r.countries.length === 0 && r.os_list.length === 0 && r.device_types.length === 0) {
+          setFormError(`Rule "${r.label}" must specify at least one Country, OS, or Device.`)
+          return
+        }
+        const rErr = validateClientUrl(r.target_url)
+        if (rErr) {
+          setFormError(`Rule "${r.label}": ${rErr}`)
+          return
+        }
+      }
+    }
+
+    if (routingMode === 'ab_test') {
+      if (abVariants.length < 2 || abVariants.length > 5) {
+        setFormError('A/B Split Test requires between 2 and 5 variants.')
+        return
+      }
+      const totalWeight = abVariants.reduce((sum, v) => sum + Number(v.weight || 0), 0)
+      if (totalWeight !== 100) {
+        setFormError(`A/B Split Test weights must sum to 100% (currently ${totalWeight}%).`)
+        return
+      }
+      for (const v of abVariants) {
+        if (!v.label.trim()) {
+          setFormError('Every A/B variant requires a label.')
+          return
+        }
+        const vErr = validateClientUrl(v.target_url)
+        if (vErr) {
+          setFormError(`Variant "${v.label}": ${vErr}`)
+          return
+        }
+      }
+    }
+
     const finalDestination = appendUtmParams(originalUrl, {
       utm_source: utmSource,
       utm_medium: utmMedium,
@@ -222,7 +312,11 @@ export default function CreateEditLinkModal({
             og_description: ogDescription.trim() || undefined,
             clear_og_description: Boolean(editingLink.og_description && !ogDescription.trim()),
             og_image_url: ogImageUrl.trim() || undefined,
-            clear_og_image_url: Boolean(editingLink.og_image_url && !ogImageUrl.trim())
+            clear_og_image_url: Boolean(editingLink.og_image_url && !ogImageUrl.trim()),
+            routing_mode: routingMode,
+            routing_rules: routingMode === 'smart' ? routingRules : [],
+            ab_variants: routingMode === 'ab_test' ? abVariants : [],
+            tags
           }
         })
         showToast('Short link updated.', 'success')
@@ -239,7 +333,11 @@ export default function CreateEditLinkModal({
           is_one_time: isOneTime,
           og_title: ogTitle.trim() || undefined,
           og_description: ogDescription.trim() || undefined,
-          og_image_url: ogImageUrl.trim() || undefined
+          og_image_url: ogImageUrl.trim() || undefined,
+          routing_mode: routingMode,
+          routing_rules: routingMode === 'smart' ? routingRules : [],
+          ab_variants: routingMode === 'ab_test' ? abVariants : [],
+          tags
         })
         showToast('Short link created.', 'success')
       }
@@ -301,6 +399,34 @@ export default function CreateEditLinkModal({
             placeholder='Marketing banner'
             value={title}
             onChange={e => setTitle(e.target.value)}
+          />
+
+          <Autocomplete
+            multiple
+            freeSolo
+            options={(existingTags || []).map(t => t.name)}
+            value={tags}
+            onChange={(_e, next) => setTags(next.slice(0, 10))}
+            renderTags={(value, getTagProps) =>
+              value.map((option, index) => (
+                <Chip
+                  {...getTagProps({ index })}
+                  key={option}
+                  label={option}
+                  size='small'
+                  color='primary'
+                  variant='outlined'
+                />
+              ))
+            }
+            renderInput={params => (
+              <TextField
+                {...params}
+                label='Campaign Tags (optional)'
+                placeholder='Type tag & press Enter (e.g. launch-2026)'
+                helperText='Group links into campaigns for combined analytics (max 10)'
+              />
+            )}
           />
 
           {!editingLink && customDomains && customDomains.length > 0 && (
@@ -562,6 +688,326 @@ export default function CreateEditLinkModal({
                           {ogDescription}
                         </Typography>
                       )}
+                    </Box>
+                  </Box>
+                )}
+              </Box>
+            </Collapse>
+          </Box>
+
+          {/* Tier 2: Smart Routing & A/B Split Testing */}
+          <Box className='rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3'>
+            <Box className='flex items-center justify-between'>
+              <Box className='flex items-center gap-2'>
+                <Icon icon='tabler:route' width={18} className='text-[var(--accent-text)]' />
+                <Typography variant='subtitle2' fontWeight={600}>
+                  Smart Routing & A/B Split Testing
+                </Typography>
+                {routingMode !== 'standard' && (
+                  <Chip
+                    label={routingMode === 'smart' ? 'Smart Rules' : 'A/B Test'}
+                    size='small'
+                    color='secondary'
+                    sx={{ height: 20, fontSize: '0.68rem' }}
+                  />
+                )}
+              </Box>
+              <Button
+                type='button'
+                size='small'
+                color='inherit'
+                onClick={() => setShowRouting(prev => !prev)}
+              >
+                {showRouting ? 'Hide' : 'Configure'}
+              </Button>
+            </Box>
+
+            <Collapse in={showRouting}>
+              <Box className='mt-3 flex flex-col gap-3'>
+                <ToggleButtonGroup
+                  exclusive
+                  size='small'
+                  fullWidth
+                  value={routingMode}
+                  onChange={(_e, next: RoutingMode | null) => {
+                    if (!next) return
+                    setRoutingMode(next)
+                    if (next === 'smart' && routingRules.length === 0) {
+                      setRoutingRules([
+                        {
+                          label: 'Rule 1',
+                          countries: [],
+                          os_list: [],
+                          device_types: [],
+                          target_url: ''
+                        }
+                      ])
+                    }
+                  }}
+                >
+                  <ToggleButton value='standard'>Standard URL</ToggleButton>
+                  <ToggleButton value='smart'>Smart Rules</ToggleButton>
+                  <ToggleButton value='ab_test'>A/B Split Test</ToggleButton>
+                </ToggleButtonGroup>
+
+                {routingMode === 'smart' && (
+                  <Box className='flex flex-col gap-3'>
+                    <Typography variant='caption' color='text.secondary'>
+                      Rules evaluate top-to-bottom (first match wins). Unmatched visitors fall back to Destination URL.
+                    </Typography>
+                    {routingRules.map((rule, idx) => (
+                      <Box
+                        key={idx}
+                        className='flex flex-col gap-2 rounded-lg border border-[var(--border-hairline)] p-2.5'
+                      >
+                        <Box className='flex items-center justify-between gap-2'>
+                          <TextField
+                            size='small'
+                            label={`Rule #${idx + 1} Label`}
+                            placeholder='e.g. India iOS'
+                            value={rule.label}
+                            onChange={e => {
+                              const copy = [...routingRules]
+                              copy[idx] = { ...copy[idx], label: e.target.value }
+                              setRoutingRules(copy)
+                            }}
+                            sx={{ flex: 1 }}
+                          />
+                          <Box className='flex items-center'>
+                            <IconButton
+                              size='small'
+                              disabled={idx === 0}
+                              onClick={() => {
+                                const copy = [...routingRules]
+                                ;[copy[idx - 1], copy[idx]] = [copy[idx], copy[idx - 1]]
+                                setRoutingRules(copy)
+                              }}
+                            >
+                              <Icon icon='tabler:arrow-up' width={16} />
+                            </IconButton>
+                            <IconButton
+                              size='small'
+                              disabled={idx === routingRules.length - 1}
+                              onClick={() => {
+                                const copy = [...routingRules]
+                                ;[copy[idx + 1], copy[idx]] = [copy[idx], copy[idx + 1]]
+                                setRoutingRules(copy)
+                              }}
+                            >
+                              <Icon icon='tabler:arrow-down' width={16} />
+                            </IconButton>
+                            <IconButton
+                              size='small'
+                              color='error'
+                              onClick={() =>
+                                setRoutingRules(routingRules.filter((_, i) => i !== idx))
+                              }
+                            >
+                              <Icon icon='tabler:trash' width={16} />
+                            </IconButton>
+                          </Box>
+                        </Box>
+
+                        <Box className='grid grid-cols-1 gap-2 sm:grid-cols-3'>
+                          <Autocomplete
+                            multiple
+                            freeSolo
+                            size='small'
+                            options={COUNTRY_OPTIONS}
+                            value={rule.countries}
+                            onChange={(_e, val) => {
+                              const copy = [...routingRules]
+                              copy[idx] = {
+                                ...copy[idx],
+                                countries: val.map(c => c.trim().toUpperCase()).filter(Boolean)
+                              }
+                              setRoutingRules(copy)
+                            }}
+                            renderInput={params => (
+                              <TextField {...params} label='Countries' placeholder='IN, US' />
+                            )}
+                          />
+                          <Autocomplete
+                            multiple
+                            size='small'
+                            options={OS_OPTIONS}
+                            value={rule.os_list}
+                            onChange={(_e, val) => {
+                              const copy = [...routingRules]
+                              copy[idx] = { ...copy[idx], os_list: val }
+                              setRoutingRules(copy)
+                            }}
+                            renderInput={params => (
+                              <TextField {...params} label='OS' placeholder='iOS, Android' />
+                            )}
+                          />
+                          <Autocomplete
+                            multiple
+                            size='small'
+                            options={DEVICE_OPTIONS}
+                            value={rule.device_types}
+                            onChange={(_e, val) => {
+                              const copy = [...routingRules]
+                              copy[idx] = { ...copy[idx], device_types: val }
+                              setRoutingRules(copy)
+                            }}
+                            renderInput={params => (
+                              <TextField {...params} label='Device' placeholder='Mobile' />
+                            )}
+                          />
+                        </Box>
+
+                        <TextField
+                          size='small'
+                          fullWidth
+                          label='Target URL'
+                          placeholder='https://apps.apple.com/...'
+                          value={rule.target_url}
+                          onChange={e => {
+                            const copy = [...routingRules]
+                            copy[idx] = { ...copy[idx], target_url: e.target.value }
+                            setRoutingRules(copy)
+                          }}
+                        />
+                      </Box>
+                    ))}
+                    {routingRules.length < 20 && (
+                      <Button
+                        size='small'
+                        variant='outlined'
+                        startIcon={<Icon icon='tabler:plus' width={15} />}
+                        onClick={() =>
+                          setRoutingRules([
+                            ...routingRules,
+                            {
+                              label: `Rule ${routingRules.length + 1}`,
+                              countries: [],
+                              os_list: [],
+                              device_types: [],
+                              target_url: ''
+                            }
+                          ])
+                        }
+                      >
+                        Add Routing Rule
+                      </Button>
+                    )}
+                  </Box>
+                )}
+
+                {routingMode === 'ab_test' && (
+                  <Box className='flex flex-col gap-2.5'>
+                    <Box className='flex items-center justify-between'>
+                      <Typography variant='caption' color='text.secondary'>
+                        Sticky 7-day variant assignment summing to 100%.
+                      </Typography>
+                      <Button
+                        size='small'
+                        variant='text'
+                        onClick={() => {
+                          const count = abVariants.length
+                          const base = Math.floor(100 / count)
+                          const rem = 100 - base * count
+                          setAbVariants(
+                            abVariants.map((v, i) => ({
+                              ...v,
+                              weight: i === 0 ? base + rem : base
+                            }))
+                          )
+                        }}
+                      >
+                        Equal Split
+                      </Button>
+                    </Box>
+
+                    {abVariants.map((variant, idx) => (
+                      <Box
+                        key={idx}
+                        className='grid grid-cols-12 items-center gap-2 rounded-lg border border-[var(--border-hairline)] p-2'
+                      >
+                        <TextField
+                          size='small'
+                          label='Label'
+                          value={variant.label}
+                          onChange={e => {
+                            const copy = [...abVariants]
+                            copy[idx] = { ...copy[idx], label: e.target.value }
+                            setAbVariants(copy)
+                          }}
+                          className='col-span-4'
+                        />
+                        <TextField
+                          size='small'
+                          type='number'
+                          label='Weight %'
+                          inputProps={{ min: 1, max: 100 }}
+                          value={variant.weight}
+                          onChange={e => {
+                            const copy = [...abVariants]
+                            copy[idx] = {
+                              ...copy[idx],
+                              weight: Number.parseInt(e.target.value || '0', 10)
+                            }
+                            setAbVariants(copy)
+                          }}
+                          className='col-span-3'
+                        />
+                        <TextField
+                          size='small'
+                          label='Target URL'
+                          placeholder='https://example.com/v2'
+                          value={variant.target_url}
+                          onChange={e => {
+                            const copy = [...abVariants]
+                            copy[idx] = { ...copy[idx], target_url: e.target.value }
+                            setAbVariants(copy)
+                          }}
+                          className={abVariants.length > 2 ? 'col-span-4' : 'col-span-5'}
+                        />
+                        {abVariants.length > 2 && (
+                          <IconButton
+                            size='small'
+                            color='error'
+                            className='col-span-1'
+                            onClick={() => setAbVariants(abVariants.filter((_, i) => i !== idx))}
+                          >
+                            <Icon icon='tabler:trash' width={16} />
+                          </IconButton>
+                        )}
+                      </Box>
+                    ))}
+
+                    <Box className='flex items-center justify-between'>
+                      {abVariants.length < 5 ? (
+                        <Button
+                          size='small'
+                          variant='outlined'
+                          startIcon={<Icon icon='tabler:plus' width={15} />}
+                          onClick={() =>
+                            setAbVariants([
+                              ...abVariants,
+                              {
+                                label: `Variant ${String.fromCharCode(65 + abVariants.length)}`,
+                                weight: 0,
+                                target_url: ''
+                              }
+                            ])
+                          }
+                        >
+                          Add Variant
+                        </Button>
+                      ) : (
+                        <span />
+                      )}
+                      <Chip
+                        size='small'
+                        label={`Total: ${abVariants.reduce((s, v) => s + Number(v.weight || 0), 0)}%`}
+                        color={
+                          abVariants.reduce((s, v) => s + Number(v.weight || 0), 0) === 100
+                            ? 'success'
+                            : 'warning'
+                        }
+                      />
                     </Box>
                   </Box>
                 )}

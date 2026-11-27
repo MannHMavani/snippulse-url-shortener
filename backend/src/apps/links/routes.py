@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from apps.links.schemas import (
     AbuseReportRequest,
     BulkLinksRequest,
+    BulkQrZipRequest,
     ClaimLinksRequest,
     CreateLinkRequest,
     FetchMetadataRequest,
@@ -35,13 +36,17 @@ from apps.links.services import (
     consume_one_time_link,
     create_short_link,
     delete_user_link,
+    delete_user_tag,
+    export_bulk_qr_zip,
     export_user_links_csv,
     fetch_link_metadata,
     get_link_gate_info,
     get_owned_link_qr,
     get_public_link_qr,
     get_user_link,
+    import_links_csv,
     list_user_links,
+    list_user_tags,
     resolve_and_redirect,
     submit_abuse_report,
     unlock_protected_link,
@@ -97,10 +102,11 @@ async def list_links(
     offset: int = Query(default=0, ge=0, le=1_000_000),
     search: str | None = Query(default=None, max_length=200),
     status: LinkStatusFilter = Query(default="all"),
+    tag: str | None = Query(default=None, max_length=40),
     current_user: User = Depends(require_user_or_api_key("links:read")),
     db: AsyncSession = Depends(get_async_db),
 ) -> APIResponse:
-    """List owned short links with search and status filters."""
+    """List owned short links with search, status, and tag filters."""
     return await list_user_links(
         db,
         current_user.id,
@@ -108,6 +114,7 @@ async def list_links(
         offset=offset,
         search=search,
         status_filter=status,
+        tag=tag,
     )
 
 
@@ -148,6 +155,59 @@ async def bulk_update_links(
 ) -> APIResponse:
     """Bulk pause, resume, or soft-delete owned short links and invalidate Redis caches."""
     return await bulk_update_user_links(db, redis_client, current_user.id, payload)
+
+
+@router.post(
+    "/import",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(rate_limit_create()), Depends(require_csrf_unless_api_key)],
+)
+async def import_csv_links(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_user_or_api_key("links:write")),
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+) -> APIResponse:
+    """Batch-create up to 250 short links from a CSV file with partial-success reporting."""
+    return await import_links_csv(db, redis_client, current_user.id, file)
+
+
+@router.post(
+    "/qr-zip",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(require_csrf_unless_api_key)],
+)
+async def bulk_qr_zip(
+    payload: BulkQrZipRequest,
+    current_user: User = Depends(require_user_or_api_key("links:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> Response:
+    """Download a ZIP archive of QR codes for selected owned links."""
+    return await export_bulk_qr_zip(db, current_user.id, payload)
+
+
+@router.get("/tags", include_in_schema=settings.openapi_enabled)
+async def list_tags(
+    current_user: User = Depends(require_user_or_api_key("links:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> APIResponse:
+    """List all campaign tags belonging to the authenticated user."""
+    return await list_user_tags(db, current_user.id)
+
+
+@router.delete(
+    "/tags/{tag_id}",
+    include_in_schema=settings.openapi_enabled,
+    dependencies=[Depends(require_csrf_unless_api_key)],
+)
+async def delete_tag(
+    tag_id: int = Path(ge=1, le=9_223_372_036_854_775_807),
+    current_user: User = Depends(require_user_or_api_key("links:write")),
+    db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
+) -> APIResponse:
+    """Delete an owned campaign tag."""
+    return await delete_user_tag(db, redis_client, tag_id, current_user.id)
 
 
 @router.post(

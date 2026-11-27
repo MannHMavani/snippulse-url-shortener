@@ -22,6 +22,14 @@ class BreakdownItem(BaseModel):
     count: int
 
 
+class RouteBreakdownItem(BaseModel):
+    """Aggregated performance metrics per smart routing rule or A/B variant."""
+
+    label: str
+    clicks: int
+    unique_visitors: int
+
+
 class AnalyticsOverviewResponse(BaseModel):
     """Account-wide link and click KPIs with daily time-series."""
 
@@ -68,6 +76,7 @@ class LinkAnalyticsResponse(BaseModel):
     devices: list[BreakdownItem]
     countries: list[BreakdownItem]
     sources: list[BreakdownItem] = []
+    route_breakdown: list[RouteBreakdownItem] = []
 
 
 class LiveClickEvent(BaseModel):
@@ -87,6 +96,7 @@ class LiveClickEvent(BaseModel):
     device_type: str = "Other"
     referrer_domain: str | None = None
     source: str = "direct"
+    route_label: str | None = None
     clicked_at: str
 
 
@@ -96,3 +106,49 @@ class LiveSnapshotResponse(BaseModel):
     recent_clicks: list[LiveClickEvent]
     country_counts: dict[str, int]
     unresolved_count: int
+
+
+class CampaignSummaryItem(BaseModel):
+    """Per-tag aggregated KPI summary for /analytics/campaigns."""
+
+    id: int
+    name: str
+    color: str
+    link_count: int
+    total_clicks: int
+    period_clicks: int
+    unique_visitors: int
+
+
+class CampaignTopLinkItem(BaseModel):
+    """Top-performing link within a campaign tag."""
+
+    id: int
+    short_code: str
+    short_url: str
+    title: str | None
+    period_clicks: int
+    total_clicks: int
+
+
+class CampaignAnalyticsResponse(BaseModel):
+    """Detailed combined analytics for all links under a campaign tag."""
+
+    tag_id: int
+    name: str
+    color: str
+    link_count: int
+    total_clicks: int
+    period_clicks: int
+    unique_visitors: int
+    days: int
+    start_date: str
+    end_date: str
+    daily_series: list[DailyClickPoint]
+    top_referrers: list[BreakdownItem]
+    browsers: list[BreakdownItem]
+    operating_systems: list[BreakdownItem]
+    devices: list[BreakdownItem]
+    countries: list[BreakdownItem]
+    sources: list[BreakdownItem] = []
+    top_links: list[CampaignTopLinkItem] = []

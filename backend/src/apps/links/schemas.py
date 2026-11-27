@@ -3,9 +3,94 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from core.schemas.base import ORMBaseSchema
+
+RoutingMode = Literal["standard", "smart", "ab_test"]
+
+
+class RoutingRuleInput(BaseModel):
+    """Single conditional redirect rule (AND logic across non-empty matchers)."""
+
+    label: str = Field(min_length=1, max_length=80)
+    countries: list[str] = Field(default_factory=list, max_length=50)
+    os_list: list[str] = Field(default_factory=list, max_length=20)
+    device_types: list[str] = Field(default_factory=list, max_length=10)
+    target_url: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("label", "target_url", mode="before")
+    @classmethod
+    def _strip_text(cls, value: str | None) -> str:
+        return (value or "").strip()
+
+    @field_validator("countries")
+    @classmethod
+    def _normalize_countries(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            code = str(item).strip().upper()
+            if len(code) == 2 and code.isalpha() and code not in cleaned:
+                cleaned.append(code)
+        return cleaned
+
+    @field_validator("os_list", "device_types")
+    @classmethod
+    def _normalize_str_list(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for item in value:
+            norm = str(item).strip()
+            if norm and norm not in cleaned:
+                cleaned.append(norm[:64])
+        return cleaned
+
+    @model_validator(mode="after")
+    def _ensure_at_least_one_condition(self) -> "RoutingRuleInput":
+        if not (self.countries or self.os_list or self.device_types):
+            raise ValueError(
+                "Each smart routing rule must specify at least one Country, OS, or Device."
+            )
+        return self
+
+
+class RoutingRuleResponse(BaseModel):
+    """Serialized smart routing rule."""
+
+    priority: int
+    label: str
+    countries: list[str]
+    os_list: list[str]
+    device_types: list[str]
+    target_url: str
+
+
+class AbVariantInput(BaseModel):
+    """Single weighted A/B split test destination."""
+
+    label: str = Field(min_length=1, max_length=80)
+    weight: int = Field(ge=1, le=100)
+    target_url: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("label", "target_url", mode="before")
+    @classmethod
+    def _strip_text(cls, value: str | None) -> str:
+        return (value or "").strip()
+
+
+class AbVariantResponse(BaseModel):
+    """Serialized A/B split test variant."""
+
+    label: str
+    weight: int
+    target_url: str
+
+
+class TagItem(BaseModel):
+    """User-scoped campaign tag."""
+
+    id: int
+    name: str
+    color: str = "#6366F1"
 
 
 class CreateLinkRequest(BaseModel):
@@ -26,6 +111,10 @@ class CreateLinkRequest(BaseModel):
     og_title: str | None = Field(default=None, max_length=120)
     og_description: str | None = Field(default=None, max_length=300)
     og_image_url: str | None = Field(default=None, max_length=2048)
+    routing_mode: RoutingMode = Field(default="standard")
+    routing_rules: list[RoutingRuleInput] = Field(default_factory=list, max_length=20)
+    ab_variants: list[AbVariantInput] = Field(default_factory=list, max_length=5)
+    tags: list[str] = Field(default_factory=list, max_length=10)
     turnstile_token: str | None = Field(default=None, max_length=4096)
 
     @field_validator(
@@ -74,6 +163,10 @@ class UpdateLinkRequest(BaseModel):
     clear_og_description: bool = False
     og_image_url: str | None = Field(default=None, max_length=2048)
     clear_og_image_url: bool = False
+    routing_mode: RoutingMode | None = None
+    routing_rules: list[RoutingRuleInput] | None = Field(default=None, max_length=20)
+    ab_variants: list[AbVariantInput] | None = Field(default=None, max_length=5)
+    tags: list[str] | None = Field(default=None, max_length=10)
 
     @field_validator(
         "title", "password", "og_title", "og_description", "og_image_url", mode="before"
@@ -112,6 +205,10 @@ class ShortUrlResponse(ORMBaseSchema):
     og_title: str | None = None
     og_description: str | None = None
     og_image_url: str | None = None
+    routing_mode: RoutingMode = "standard"
+    routing_rules: list[RoutingRuleResponse] = []
+    ab_variants: list[AbVariantResponse] = []
+    tags: list[TagItem] = []
     click_count: int
     last_clicked_at: datetime | None
     created_at: datetime
@@ -137,6 +234,10 @@ class PublicLinkCreatedResponse(BaseModel):
     og_title: str | None = None
     og_description: str | None = None
     og_image_url: str | None = None
+    routing_mode: RoutingMode = "standard"
+    routing_rules: list[RoutingRuleResponse] = []
+    ab_variants: list[AbVariantResponse] = []
+    tags: list[TagItem] = []
     claim_token: str | None = None
     created_at: datetime
 
@@ -243,4 +344,40 @@ class UrlMetadataResponse(BaseModel):
     og_description: str | None = None
     og_image_url: str | None = None
 
-QrEccLevel = Literal["L", "M", "Q", "H"]
+
+class BulkCsvImportRowError(BaseModel):
+    """Single row failure recorded during CSV link import."""
+
+    row_number: int
+    original_url: str
+    error: str
+
+
+class BulkCsvImportResponse(BaseModel):
+    """Summary returned by POST /links/import."""
+
+    created_count: int
+    failed_count: int
+    created_links: list[ShortUrlResponse]
+    errors: list[BulkCsvImportRowError]
+
+
+class BulkQrZipRequest(BaseModel):
+    """Request payload for batch QR code ZIP export."""
+
+    link_ids: list[int] = Field(min_length=1, max_length=100)
+    format: QrFormat = "png"
+    size: int = Field(default=10, ge=4, le=20)
+    fg: str = "#0F172A"
+    bg: str = "#FFFFFF"
+    ecc: QrEccLevel = "M"
+    preset_logo: QrPresetLogo = "none"
+
+    @field_validator("link_ids")
+    @classmethod
+    def _validate_positive_unique_ids(cls, value: list[int]) -> list[int]:
+        unique_ids = list(dict.fromkeys(value))
+        int64_max = 9_223_372_036_854_775_807
+        if any(link_id <= 0 or link_id > int64_max for link_id in unique_ids):
+            raise ValueError("All link IDs must be positive integers within the int64 range.")
+        return unique_ids

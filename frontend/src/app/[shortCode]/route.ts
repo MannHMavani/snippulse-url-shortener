@@ -157,8 +157,16 @@ export async function GET(
           'Cache-Control': 'no-store, must-revalidate',
           Pragma: 'no-cache'
         })
-        const setCookie = backendRes.headers.get('set-cookie')
-        if (setCookie) resHeaders.set('set-cookie', setCookie)
+        const setCookies =
+          typeof backendRes.headers.getSetCookie === 'function'
+            ? backendRes.headers.getSetCookie()
+            : []
+        if (setCookies.length > 0) {
+          for (const sc of setCookies) resHeaders.append('set-cookie', sc)
+        } else {
+          const singleCookie = backendRes.headers.get('set-cookie')
+          if (singleCookie) resHeaders.set('set-cookie', singleCookie)
+        }
 
         return new NextResponse(null, {
           status: 302,

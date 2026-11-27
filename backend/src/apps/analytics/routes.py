@@ -12,9 +12,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.analytics.services import (
     export_link_analytics_csv,
+    get_campaign_analytics,
     get_link_analytics,
     get_overview,
     get_recent_live_snapshot,
+    list_campaigns_summary,
 )
 from apps.analytics.stream_buffer import live_channel_for_user
 from core.config import settings
@@ -50,6 +52,44 @@ async def analytics_overview(
         start_date=start_date,
         end_date=end_date,
         redis_client=redis_client,
+    )
+
+
+@router.get("/analytics/campaigns", include_in_schema=settings.openapi_enabled)
+async def analytics_campaigns(
+    days: int = Query(default=30, ge=1, le=90),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    current_user: User = Depends(require_user_or_api_key("analytics:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> APIResponse:
+    """List campaign tags with aggregated link and click KPIs."""
+    return await list_campaigns_summary(
+        db,
+        current_user.id,
+        days=days,
+        start_date=start_date,
+        end_date=end_date,
+    )
+
+
+@router.get("/analytics/campaigns/{tag_name}", include_in_schema=settings.openapi_enabled)
+async def analytics_campaign_detail(
+    tag_name: str = Path(min_length=1, max_length=40),
+    days: int = Query(default=30, ge=1, le=90),
+    start_date: date | None = Query(default=None),
+    end_date: date | None = Query(default=None),
+    current_user: User = Depends(require_user_or_api_key("analytics:read")),
+    db: AsyncSession = Depends(get_async_db),
+) -> APIResponse:
+    """Get combined multi-link analytics for a specific campaign tag."""
+    return await get_campaign_analytics(
+        db,
+        current_user.id,
+        tag_name,
+        days=days,
+        start_date=start_date,
+        end_date=end_date,
     )
 
 

@@ -1,4 +1,26 @@
 export type LinkStatusFilter = 'all' | 'active' | 'paused' | 'scheduled' | 'expired'
+export type RoutingMode = 'standard' | 'smart' | 'ab_test'
+
+export interface RoutingRuleItem {
+  priority?: number
+  label: string
+  countries: string[]
+  os_list: string[]
+  device_types: string[]
+  target_url: string
+}
+
+export interface AbVariantItem {
+  label: string
+  weight: number
+  target_url: string
+}
+
+export interface TagItem {
+  id: number
+  name: string
+  color: string
+}
 
 export interface CreateLinkPayload {
   original_url: string
@@ -14,6 +36,10 @@ export interface CreateLinkPayload {
   og_title?: string
   og_description?: string
   og_image_url?: string
+  routing_mode?: RoutingMode
+  routing_rules?: RoutingRuleItem[]
+  ab_variants?: AbVariantItem[]
+  tags?: string[]
 }
 
 export interface UpdateLinkPayload {
@@ -35,6 +61,10 @@ export interface UpdateLinkPayload {
   clear_og_description?: boolean
   og_image_url?: string
   clear_og_image_url?: boolean
+  routing_mode?: RoutingMode
+  routing_rules?: RoutingRuleItem[]
+  ab_variants?: AbVariantItem[]
+  tags?: string[]
 }
 
 export interface CreatedLinkResult {
@@ -55,6 +85,10 @@ export interface CreatedLinkResult {
   og_title: string | null
   og_description: string | null
   og_image_url: string | null
+  routing_mode?: RoutingMode
+  routing_rules?: RoutingRuleItem[]
+  ab_variants?: AbVariantItem[]
+  tags?: TagItem[]
   created_at: string
 }
 
@@ -78,6 +112,10 @@ export interface ShortUrlItem {
   og_title: string | null
   og_description: string | null
   og_image_url: string | null
+  routing_mode?: RoutingMode
+  routing_rules?: RoutingRuleItem[]
+  ab_variants?: AbVariantItem[]
+  tags?: TagItem[]
   created_at: string
   updated_at: string
 }
@@ -142,4 +180,27 @@ export interface UrlMetadataResult {
 }
 
 export type QrPresetLogo = 'none' | 'snippulse' | 'sparkles' | 'shopping_bag' | 'shield'
+
+export interface BulkCsvImportRowError {
+  row_number: number
+  original_url: string
+  error: string
+}
+
+export interface BulkCsvImportResult {
+  created_count: number
+  failed_count: number
+  created_links: ShortUrlItem[]
+  errors: BulkCsvImportRowError[]
+}
+
+export interface BulkQrZipPayload {
+  link_ids: number[]
+  format?: 'png' | 'svg'
+  size?: number
+  fg?: string
+  bg?: string
+  ecc?: 'L' | 'M' | 'Q' | 'H'
+  preset_logo?: QrPresetLogo
+}
 

@@ -4,15 +4,24 @@ import base64
 import html
 import io
 import re
+import secrets
+import zipfile
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 import qrcode
 from PIL import Image, ImageDraw
 from qrcode.image.svg import SvgPathImage
 from user_agents import parse as parse_ua
 
-from apps.links.schemas import QrEccLevel, QrPresetLogo, ShortUrlResponse
+from apps.links.schemas import (
+    AbVariantResponse,
+    QrEccLevel,
+    QrPresetLogo,
+    RoutingRuleResponse,
+    ShortUrlResponse,
+    TagItem,
+)
 from core.config import settings
 from core.constants.messages.validation_errors.links import (
     MESSAGE_ERROR_QR_COLOR,
@@ -95,7 +104,14 @@ def compute_cache_ttl(expires_at: datetime | None) -> int:
     return min(default_ttl, remaining)
 
 
-def serialize_short_url(link: ShortUrl, domain_name: str | None = None) -> ShortUrlResponse:
+def serialize_short_url(
+    link: ShortUrl,
+    domain_name: str | None = None,
+    *,
+    routing_rules: list[RoutingRuleResponse] | None = None,
+    ab_variants: list[AbVariantResponse] | None = None,
+    tags: list[TagItem] | None = None,
+) -> ShortUrlResponse:
     """Serialize ShortUrl ORM row into ShortUrlResponse."""
     return ShortUrlResponse(
         id=link.id,
@@ -115,6 +131,10 @@ def serialize_short_url(link: ShortUrl, domain_name: str | None = None) -> Short
         og_title=link.og_title,
         og_description=link.og_description,
         og_image_url=link.og_image_url,
+        routing_mode=getattr(link, "routing_mode", "standard") or "standard",
+        routing_rules=routing_rules or [],
+        ab_variants=ab_variants or [],
+        tags=tags or [],
         click_count=link.click_count,
         last_clicked_at=link.last_clicked_at,
         created_at=link.created_at,
@@ -404,3 +424,111 @@ def generate_qr_bytes(
         return styled_svg.encode("utf-8"), "image/svg+xml", f"qr-{safe_code}.svg"
 
     raise APIBadRequest(MESSAGE_ERROR_QR_FORMAT, error_code="INVALID_QR_FORMAT")
+
+
+def evaluate_smart_routing_rules(
+    rules: list[dict[str, Any]],
+    *,
+    country: str | None,
+    os_name: str,
+    device_type: str,
+) -> tuple[str | None, str | None]:
+    """Evaluate ordered smart routing rules (AND across non-empty conditions, first match wins).
+
+    Returns `(target_url, rule_label)` or `(None, None)` if no rule matches.
+    """
+    norm_country = (country or "").strip().upper()
+    norm_os = (os_name or "").strip().lower()
+    norm_device = (device_type or "").strip().lower()
+
+    ordered = sorted(rules, key=lambda r: int(r.get("priority", 0)))
+    for rule in ordered:
+        countries = [str(c).strip().upper() for c in (rule.get("countries") or []) if c]
+        os_list = [str(o).strip().lower() for o in (rule.get("os_list") or []) if o]
+        devices = [str(d).strip().lower() for d in (rule.get("device_types") or []) if d]
+
+        if countries and norm_country not in countries:
+            continue
+        if os_list and norm_os not in os_list:
+            continue
+        if devices and norm_device not in devices:
+            continue
+
+        target_url = str(rule.get("target_url") or "").strip()
+        label = str(rule.get("label") or "").strip()[:80]
+        if target_url:
+            return target_url, (label or None)
+
+    return None, None
+
+
+def select_ab_variant(
+    variants: list[dict[str, Any]],
+    *,
+    existing_cookie_label: str | None = None,
+) -> tuple[str | None, str | None, bool]:
+    """Select an A/B split test variant honoring sticky cookie or weighted random pick.
+
+    Returns `(target_url, variant_label, should_set_cookie)`.
+    """
+    if not variants:
+        return None, None, False
+
+    if existing_cookie_label:
+        for var in variants:
+            if str(var.get("label")) == existing_cookie_label:
+                target_url = str(var.get("target_url") or "").strip()
+                if target_url:
+                    return target_url, existing_cookie_label, False
+
+    weights = [max(1, int(var.get("weight", 1))) for var in variants]
+    total_weight = sum(weights)
+    roll = secrets.randbelow(total_weight)
+    cumulative = 0
+    chosen = variants[-1]
+    for var, w in zip(variants, weights, strict=True):
+        cumulative += w
+        if roll < cumulative:
+            chosen = var
+            break
+    target_url = str(chosen.get("target_url") or "").strip()
+    label = str(chosen.get("label") or "").strip()[:80]
+    if not target_url:
+        return None, None, False
+    return target_url, (label or None), True
+
+
+def generate_qr_zip_bytes(
+    items: list[tuple[str, str | None]],
+    *,
+    fmt: Literal["png", "svg"] = "png",
+    size: int = 10,
+    fg_color: str = "#0F172A",
+    bg_color: str = "#FFFFFF",
+    ecc: QrEccLevel = "M",
+    preset_logo: QrPresetLogo = "none",
+) -> bytes:
+    """Package QR codes for `(short_code, custom_domain)` pairs into an in-memory ZIP archive."""
+    buf = io.BytesIO()
+    seen_names: set[str] = set()
+    with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, (short_code, custom_domain) in enumerate(items, start=1):
+            content, _mime, filename = generate_qr_bytes(
+                short_code,
+                fmt,
+                size=size,
+                fg_color=fg_color,
+                bg_color=bg_color,
+                ecc=ecc,
+                custom_domain=custom_domain,
+                source_tracked=True,
+                preset_logo=preset_logo,
+            )
+            entry_name = filename
+            if entry_name in seen_names:
+                stem, ext = entry_name.rsplit(".", 1)
+                entry_name = f"{stem}-{idx}.{ext}"
+            seen_names.add(entry_name)
+            zf.writestr(entry_name, content)
+
+    return buf.getvalue()

@@ -84,6 +84,9 @@ class ShortUrl(Base):
     og_title: Mapped[str | None] = mapped_column(String(120), nullable=True)
     og_description: Mapped[str | None] = mapped_column(String(300), nullable=True)
     og_image_url: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    routing_mode: Mapped[str] = mapped_column(
+        String(16), default="standard", server_default="standard", nullable=False
+    )
     claim_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     click_count: Mapped[int] = mapped_column(
         BigInteger,

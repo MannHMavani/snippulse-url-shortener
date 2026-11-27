@@ -19,23 +19,31 @@ from apps.analytics.helpers import (
 from apps.analytics.schemas import (
     AnalyticsOverviewResponse,
     BreakdownItem,
+    CampaignAnalyticsResponse,
+    CampaignSummaryItem,
+    CampaignTopLinkItem,
     LinkAnalyticsResponse,
     LinkSummaryInfo,
     LiveClickEvent,
     LiveSnapshotResponse,
+    RouteBreakdownItem,
 )
 from core.config import settings
 from core.constants.messages.success.analytics import (
+    MESSAGE_SUCCESS_CAMPAIGNS_FETCHED,
     MESSAGE_SUCCESS_LINK_ANALYTICS_FETCHED,
     MESSAGE_SUCCESS_OVERVIEW_FETCHED,
 )
-from core.constants.messages.validation_errors.links import MESSAGE_ERROR_LINK_NOT_FOUND
+from core.constants.messages.validation_errors.links import (
+    MESSAGE_ERROR_LINK_NOT_FOUND,
+    MESSAGE_ERROR_TAG_NOT_FOUND,
+)
 from core.constants.reserved_slugs import STRING_JSON
 from core.helpers.base import ensure_utc, utc_now
 from core.helpers.geoip import resolve_country_code
 from core.helpers.security import hash_ip
 from core.logging_config import Log
-from core.models import CustomDomain, ShortUrl, UrlClick
+from core.models import CustomDomain, ShortUrl, ShortUrlTag, Tag, UrlClick
 from core.redis import (
     bump_cache_version,
     cache_get_json,
@@ -70,6 +78,7 @@ class ClickEventData:
     country: str | None
     increment_counter: bool
     source: str = "direct"
+    route_label: str | None = None
     clicked_at: datetime | None = None
 
 
@@ -114,6 +123,7 @@ async def record_clicks_batch(
                         ip_hash=ip_digest,
                         country=country,
                         source=ev.source or "direct",
+                        route_label=(ev.route_label[:80] if ev.route_label else None),
                     )
                 )
 
@@ -169,6 +179,7 @@ async def record_click(
     x_country: str | None = None,
     increment_counter: bool = True,
     source: str = "direct",
+    route_label: str | None = None,
 ) -> None:
     """Direct single-click fallback when Redis Stream buffering is unavailable."""
     country = resolve_country_code(client_ip, cf_country, x_country)
@@ -183,6 +194,7 @@ async def record_click(
                 country=country,
                 increment_counter=increment_counter,
                 source=source,
+                route_label=route_label,
                 clicked_at=utc_now(),
             )
         ],
@@ -387,9 +399,10 @@ async def _build_link_analytics_payload(
     devices: list[BreakdownItem] = []
     countries: list[BreakdownItem] = []
     sources: list[BreakdownItem] = []
+    route_breakdown: list[RouteBreakdownItem] = []
 
     if dialect_name == "postgresql":
-        # Single Index-Only Scan over ix_url_clicks_analytics_cover replaces 7 round-trips.
+        # Single Index-Only Scan over ix_url_clicks_analytics_cover replaces 8 round-trips.
         grouped_sql = text(
             """
             WITH base AS (
@@ -401,6 +414,7 @@ async def _build_link_analytics_payload(
                     device_type,
                     country,
                     source,
+                    route_label,
                     ip_hash
                 FROM url_clicks
                 WHERE short_url_id = :link_id
@@ -415,6 +429,7 @@ async def _build_link_analytics_payload(
                 GROUPING(device_type) AS g_device,
                 GROUPING(country) AS g_country,
                 GROUPING(source) AS g_source,
+                GROUPING(route_label) AS g_route,
                 day,
                 referrer_domain,
                 browser,
@@ -422,14 +437,17 @@ async def _build_link_analytics_payload(
                 device_type,
                 country,
                 source,
+                route_label,
                 COUNT(*) AS cnt,
                 CASE
-                    WHEN GROUPING(day) = 0 OR (
-                        GROUPING(day) = 1 AND GROUPING(referrer_domain) = 1
-                        AND GROUPING(browser) = 1 AND GROUPING(os) = 1
-                        AND GROUPING(device_type) = 1 AND GROUPING(country) = 1
-                        AND GROUPING(source) = 1
-                    ) THEN COUNT(DISTINCT ip_hash)
+                    WHEN GROUPING(day) = 0
+                        OR GROUPING(route_label) = 0
+                        OR (
+                            GROUPING(day) = 1 AND GROUPING(referrer_domain) = 1
+                            AND GROUPING(browser) = 1 AND GROUPING(os) = 1
+                            AND GROUPING(device_type) = 1 AND GROUPING(country) = 1
+                            AND GROUPING(source) = 1 AND GROUPING(route_label) = 1
+                        ) THEN COUNT(DISTINCT ip_hash)
                     ELSE 0
                 END AS uniq,
                 CASE
@@ -449,7 +467,8 @@ async def _build_link_analytics_payload(
                 (os),
                 (device_type),
                 (country),
-                (source)
+                (source),
+                (route_label)
             )
             """
         )
@@ -466,9 +485,10 @@ async def _build_link_analytics_payload(
         device_items: list[BreakdownItem] = []
         country_items: list[BreakdownItem] = []
         source_items: list[BreakdownItem] = []
+        route_items: list[RouteBreakdownItem] = []
 
         for row in rows:
-            g_day, g_ref, g_browser, g_os, g_device, g_country, g_source = (
+            g_day, g_ref, g_browser, g_os, g_device, g_country, g_source, g_route = (
                 int(row[0]),
                 int(row[1]),
                 int(row[2]),
@@ -476,11 +496,12 @@ async def _build_link_analytics_payload(
                 int(row[4]),
                 int(row[5]),
                 int(row[6]),
+                int(row[7]),
             )
-            cnt = int(row[14] or 0)
-            uniq = int(row[15] or 0)
-            qr_cnt = int(row[16] or 0)
-            direct_cnt = int(row[17] or 0)
+            cnt = int(row[16] or 0)
+            uniq = int(row[17] or 0)
+            qr_cnt = int(row[18] or 0)
+            direct_cnt = int(row[19] or 0)
 
             all_grouped = (
                 g_day == 1
@@ -490,37 +511,40 @@ async def _build_link_analytics_payload(
                 and g_device == 1
                 and g_country == 1
                 and g_source == 1
+                and g_route == 1
             )
             if all_grouped:
                 period_clicks = cnt
                 unique_visitors = uniq
             elif g_day == 0:
-                if row[7] is not None:
-                    counts_by_day[str(row[7])[:10]] = (cnt, uniq, qr_cnt, direct_cnt)
+                if row[8] is not None:
+                    counts_by_day[str(row[8])[:10]] = (cnt, uniq, qr_cnt, direct_cnt)
             elif g_ref == 0:
                 ref_items.append(
-                    BreakdownItem(label=str(row[8]) if row[8] else "Direct", count=cnt)
+                    BreakdownItem(label=str(row[9]) if row[9] else "Direct", count=cnt)
                 )
             elif g_browser == 0:
                 browser_items.append(
-                    BreakdownItem(label=str(row[9]) if row[9] else "Unknown", count=cnt)
+                    BreakdownItem(label=str(row[10]) if row[10] else "Unknown", count=cnt)
                 )
             elif g_os == 0:
                 os_items.append(
-                    BreakdownItem(label=str(row[10]) if row[10] else "Unknown", count=cnt)
+                    BreakdownItem(label=str(row[11]) if row[11] else "Unknown", count=cnt)
                 )
             elif g_device == 0:
                 device_items.append(
-                    BreakdownItem(label=str(row[11]) if row[11] else "Other", count=cnt)
+                    BreakdownItem(label=str(row[12]) if row[12] else "Other", count=cnt)
                 )
             elif g_country == 0:
                 country_items.append(
-                    BreakdownItem(label=str(row[12]) if row[12] else "Unknown", count=cnt)
+                    BreakdownItem(label=str(row[13]) if row[13] else "Unknown", count=cnt)
                 )
             elif g_source == 0:
-                s_lbl = "QR Scan" if str(row[13]).lower() == "qr" else "Direct"
-                source_items.append(
-                    BreakdownItem(label=s_lbl, count=cnt)
+                s_lbl = "QR Scan" if str(row[14]).lower() == "qr" else "Direct"
+                source_items.append(BreakdownItem(label=s_lbl, count=cnt))
+            elif g_route == 0 and row[15] is not None:
+                route_items.append(
+                    RouteBreakdownItem(label=str(row[15]), clicks=cnt, unique_visitors=uniq)
                 )
 
         top_referrers = sorted(ref_items, key=lambda item: item.count, reverse=True)[:10]
@@ -529,6 +553,7 @@ async def _build_link_analytics_payload(
         devices = sorted(device_items, key=lambda item: item.count, reverse=True)[:10]
         countries = sorted(country_items, key=lambda item: item.count, reverse=True)[:10]
         sources = sorted(source_items, key=lambda item: item.count, reverse=True)[:10]
+        route_breakdown = sorted(route_items, key=lambda item: item.clicks, reverse=True)[:20]
     else:
         period_stmt = select(
             func.count(UrlClick.id),
@@ -590,6 +615,28 @@ async def _build_link_analytics_payload(
             )
             for item in raw_sources
         ]
+        route_stmt = (
+            select(
+                UrlClick.route_label,
+                func.count(UrlClick.id),
+                func.count(func.distinct(UrlClick.ip_hash)),
+            )
+            .where(
+                UrlClick.short_url_id == link.id,
+                UrlClick.clicked_at >= start_dt,
+                UrlClick.clicked_at < end_dt,
+                UrlClick.route_label.is_not(None),
+            )
+            .group_by(UrlClick.route_label)
+            .order_by(func.count(UrlClick.id).desc())
+            .limit(20)
+        )
+        route_rows = (await db.execute(route_stmt)).all()
+        route_breakdown = [
+            RouteBreakdownItem(label=str(r[0]), clicks=int(r[1]), unique_visitors=int(r[2]))
+            for r in route_rows
+            if r[0]
+        ]
 
     short_url = f"{settings.SHORT_BASE_URL.rstrip('/')}/{link.short_code}"
     return (
@@ -619,6 +666,7 @@ async def _build_link_analytics_payload(
             devices=devices,
             countries=countries,
             sources=sources,
+            route_breakdown=route_breakdown,
         ),
         is_custom,
     )
@@ -748,6 +796,7 @@ async def get_recent_live_snapshot(
             UrlClick.device_type,
             UrlClick.referrer_domain,
             UrlClick.source,
+            UrlClick.route_label,
             UrlClick.clicked_at,
         )
         .select_from(UrlClick)
@@ -774,7 +823,8 @@ async def get_recent_live_snapshot(
             device_type=str(row[8]),
             referrer_domain=row[9],
             source=str(row[10] or "direct"),
-            clicked_at=(ensure_utc(row[11]) or utc_now()).isoformat(),
+            route_label=row[11],
+            clicked_at=(ensure_utc(row[12]) or utc_now()).isoformat(),
         )
         for row in recent_rows
     ]
@@ -799,4 +849,265 @@ async def get_recent_live_snapshot(
         recent_clicks=recent_clicks,
         country_counts=country_counts,
         unresolved_count=unresolved_count,
+    )
+
+
+async def list_campaigns_summary(
+    db: AsyncSession,
+    user_id: int,
+    days: int = 30,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> APIResponse:
+    """List all campaign tags for user_id with aggregated link and click KPIs."""
+    _start_day, _end_day, start_dt, end_dt, _span, _is_custom = resolve_date_window(
+        days, start_date, end_date
+    )
+    tags_stmt = select(Tag).where(Tag.user_id == user_id).order_by(Tag.name.asc())
+    tags = list((await db.execute(tags_stmt)).scalars().all())
+    if not tags:
+        return APIResponse(message=MESSAGE_SUCCESS_CAMPAIGNS_FETCHED, data=[])
+
+    # Link count & total clicks per tag
+    link_agg_stmt = (
+        select(
+            ShortUrlTag.tag_id,
+            func.count(func.distinct(ShortUrl.id)),
+            func.coalesce(func.sum(ShortUrl.click_count), 0),
+        )
+        .select_from(ShortUrlTag)
+        .join(ShortUrl, ShortUrlTag.short_url_id == ShortUrl.id)
+        .where(
+            ShortUrlTag.tag_id.in_([t.id for t in tags]),
+            ShortUrl.user_id == user_id,
+            ShortUrl.deleted.is_(False),
+        )
+        .group_by(ShortUrlTag.tag_id)
+    )
+    link_agg = {
+        int(row[0]): (int(row[1]), int(row[2]))
+        for row in (await db.execute(link_agg_stmt)).all()
+    }
+
+    # Period clicks & unique visitors per tag
+    click_agg_stmt = (
+        select(
+            ShortUrlTag.tag_id,
+            func.count(UrlClick.id),
+            func.count(func.distinct(UrlClick.ip_hash)),
+        )
+        .select_from(ShortUrlTag)
+        .join(ShortUrl, ShortUrlTag.short_url_id == ShortUrl.id)
+        .join(UrlClick, UrlClick.short_url_id == ShortUrl.id)
+        .where(
+            ShortUrlTag.tag_id.in_([t.id for t in tags]),
+            ShortUrl.user_id == user_id,
+            ShortUrl.deleted.is_(False),
+            UrlClick.clicked_at >= start_dt,
+            UrlClick.clicked_at < end_dt,
+        )
+        .group_by(ShortUrlTag.tag_id)
+    )
+    click_agg = {
+        int(row[0]): (int(row[1]), int(row[2]))
+        for row in (await db.execute(click_agg_stmt)).all()
+    }
+
+    items = [
+        CampaignSummaryItem(
+            id=t.id,
+            name=t.name,
+            color=t.color,
+            link_count=link_agg.get(t.id, (0, 0))[0],
+            total_clicks=link_agg.get(t.id, (0, 0))[1],
+            period_clicks=click_agg.get(t.id, (0, 0))[0],
+            unique_visitors=click_agg.get(t.id, (0, 0))[1],
+        ).model_dump(mode=STRING_JSON)
+        for t in tags
+    ]
+    return APIResponse(message=MESSAGE_SUCCESS_CAMPAIGNS_FETCHED, data=items)
+
+
+async def _fetch_campaign_breakdown(
+    db: AsyncSession,
+    link_ids: list[int],
+    column: Any,
+    start_dt: datetime,
+    end_dt: datetime,
+    default_label: str,
+    limit: int = 10,
+) -> list[BreakdownItem]:
+    if not link_ids:
+        return []
+    stmt = (
+        select(column, func.count(UrlClick.id))
+        .where(
+            UrlClick.short_url_id.in_(link_ids),
+            UrlClick.clicked_at >= start_dt,
+            UrlClick.clicked_at < end_dt,
+        )
+        .group_by(column)
+        .order_by(func.count(UrlClick.id).desc())
+        .limit(limit)
+    )
+    rows = (await db.execute(stmt)).all()
+    return [
+        BreakdownItem(label=str(row[0]) if row[0] else default_label, count=int(row[1]))
+        for row in rows
+    ]
+
+
+async def get_campaign_analytics(
+    db: AsyncSession,
+    user_id: int,
+    tag_name: str,
+    days: int = 30,
+    start_date: date | None = None,
+    end_date: date | None = None,
+) -> APIResponse:
+    """Return combined multi-link analytics for a specific owned campaign tag."""
+    norm_name = tag_name.strip().lower()
+    tag_stmt = select(Tag).where(Tag.user_id == user_id, Tag.name == norm_name)
+    tag = (await db.execute(tag_stmt)).scalar_one_or_none()
+    if tag is None:
+        raise APINotFound(MESSAGE_ERROR_TAG_NOT_FOUND, error_code="TAG_NOT_FOUND")
+
+    start_day, end_day, start_dt, end_dt, span_days, _is_custom = resolve_date_window(
+        days, start_date, end_date
+    )
+
+    links_stmt = (
+        select(ShortUrl)
+        .join(ShortUrlTag, ShortUrlTag.short_url_id == ShortUrl.id)
+        .where(
+            ShortUrlTag.tag_id == tag.id,
+            ShortUrl.user_id == user_id,
+            ShortUrl.deleted.is_(False),
+        )
+        .order_by(ShortUrl.click_count.desc())
+    )
+    links = list((await db.execute(links_stmt)).scalars().all())
+    link_ids = [lnk.id for lnk in links]
+    total_clicks = sum(lnk.click_count for lnk in links)
+
+    period_clicks = 0
+    unique_visitors = 0
+    counts_by_day: dict[str, tuple[int, ...]] = {}
+    top_links: list[CampaignTopLinkItem] = []
+
+    if link_ids:
+        period_row = (
+            await db.execute(
+                select(func.count(UrlClick.id), func.count(func.distinct(UrlClick.ip_hash))).where(
+                    UrlClick.short_url_id.in_(link_ids),
+                    UrlClick.clicked_at >= start_dt,
+                    UrlClick.clicked_at < end_dt,
+                )
+            )
+        ).one()
+        period_clicks = int(period_row[0] or 0)
+        unique_visitors = int(period_row[1] or 0)
+
+        day_expr = _day_bucket_expr(db)
+        series_rows = (
+            await db.execute(
+                select(
+                    day_expr.label("day"),
+                    func.count(UrlClick.id),
+                    func.count(func.distinct(UrlClick.ip_hash)),
+                    func.count(case((UrlClick.source == "qr", 1))),
+                    func.count(case((UrlClick.source == "direct", 1))),
+                )
+                .where(
+                    UrlClick.short_url_id.in_(link_ids),
+                    UrlClick.clicked_at >= start_dt,
+                    UrlClick.clicked_at < end_dt,
+                )
+                .group_by(day_expr)
+            )
+        ).all()
+        counts_by_day = {
+            str(r[0])[:10]: (int(r[1]), int(r[2]), int(r[3] or 0), int(r[4] or 0))
+            for r in series_rows
+            if r[0] is not None
+        }
+
+        per_link_rows = (
+            await db.execute(
+                select(UrlClick.short_url_id, func.count(UrlClick.id))
+                .where(
+                    UrlClick.short_url_id.in_(link_ids),
+                    UrlClick.clicked_at >= start_dt,
+                    UrlClick.clicked_at < end_dt,
+                )
+                .group_by(UrlClick.short_url_id)
+            )
+        ).all()
+        period_by_link = {int(r[0]): int(r[1]) for r in per_link_rows}
+        base_url = settings.SHORT_BASE_URL.rstrip("/")
+        top_links = sorted(
+            [
+                CampaignTopLinkItem(
+                    id=lnk.id,
+                    short_code=lnk.short_code,
+                    short_url=f"{base_url}/{lnk.short_code}",
+                    title=lnk.title,
+                    period_clicks=period_by_link.get(lnk.id, 0),
+                    total_clicks=lnk.click_count,
+                )
+                for lnk in links
+            ],
+            key=lambda x: (x.period_clicks, x.total_clicks),
+            reverse=True,
+        )[:10]
+
+    top_referrers = await _fetch_campaign_breakdown(
+        db, link_ids, UrlClick.referrer_domain, start_dt, end_dt, "Direct"
+    )
+    browsers = await _fetch_campaign_breakdown(
+        db, link_ids, UrlClick.browser, start_dt, end_dt, "Unknown"
+    )
+    operating_systems = await _fetch_campaign_breakdown(
+        db, link_ids, UrlClick.os, start_dt, end_dt, "Unknown"
+    )
+    devices = await _fetch_campaign_breakdown(
+        db, link_ids, UrlClick.device_type, start_dt, end_dt, "Other"
+    )
+    countries = await _fetch_campaign_breakdown(
+        db, link_ids, UrlClick.country, start_dt, end_dt, "Unknown"
+    )
+    raw_sources = await _fetch_campaign_breakdown(
+        db, link_ids, UrlClick.source, start_dt, end_dt, "direct"
+    )
+    sources = [
+        BreakdownItem(
+            label="QR Scan" if item.label.lower() == "qr" else "Direct",
+            count=item.count,
+        )
+        for item in raw_sources
+    ]
+
+    payload = CampaignAnalyticsResponse(
+        tag_id=tag.id,
+        name=tag.name,
+        color=tag.color,
+        link_count=len(links),
+        total_clicks=total_clicks,
+        period_clicks=period_clicks,
+        unique_visitors=unique_visitors,
+        days=span_days,
+        start_date=start_day.isoformat(),
+        end_date=end_day.isoformat(),
+        daily_series=fill_daily_series(start_day, end_day, counts_by_day),
+        top_referrers=top_referrers,
+        browsers=browsers,
+        operating_systems=operating_systems,
+        devices=devices,
+        countries=countries,
+        sources=sources,
+        top_links=top_links,
+    )
+    return APIResponse(
+        message=MESSAGE_SUCCESS_CAMPAIGNS_FETCHED,
+        data=payload.model_dump(mode=STRING_JSON),
     )

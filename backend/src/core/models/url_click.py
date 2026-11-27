@@ -31,6 +31,7 @@ class UrlClick(Base):
                 "device_type",
                 "country",
                 "source",
+                "route_label",
             ],
         ),
         {"extend_existing": True},
@@ -56,3 +57,4 @@ class UrlClick(Base):
     source: Mapped[str] = mapped_column(
         String(16), default="direct", server_default="direct", nullable=False
     )
+    route_label: Mapped[str | None] = mapped_column(String(80), nullable=True)

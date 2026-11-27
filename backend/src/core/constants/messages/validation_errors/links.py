@@ -39,3 +39,22 @@ MESSAGE_ERROR_OG_IMAGE_INVALID = "Social preview image must be a valid public ht
 MESSAGE_ERROR_QR_LOGO_INVALID = "Custom logo must be a valid PNG, JPEG, or WebP image."
 MESSAGE_ERROR_QR_LOGO_TOO_LARGE = "Custom logo file size must not exceed 512 KB."
 MESSAGE_ERROR_METADATA_FETCH_FAILED = "Unable to fetch metadata from destination URL."
+MESSAGE_ERROR_ROUTING_RULES_REQUIRED = (
+    "Smart routing mode requires between 1 and 20 valid routing rules."
+)
+MESSAGE_ERROR_ROUTING_RULE_EMPTY = (
+    "Each smart routing rule must specify at least one condition (Country, OS, or Device)."
+)
+MESSAGE_ERROR_AB_VARIANTS_REQUIRED = (
+    "A/B split testing requires between 2 and 5 destination variants."
+)
+MESSAGE_ERROR_AB_WEIGHTS_SUM = "A/B split test variant weights must sum to exactly 100."
+MESSAGE_ERROR_AB_LABELS_UNIQUE = "A/B split test variant labels must be unique per link."
+MESSAGE_ERROR_TAGS_LIMIT = "A link can have at most 10 campaign tags."
+MESSAGE_ERROR_TAG_NOT_FOUND = "Campaign tag was not found."
+MESSAGE_ERROR_CSV_INVALID = "Please upload a valid UTF-8 CSV file (up to 1 MB and 250 rows)."
+MESSAGE_ERROR_CSV_TOO_MANY_ROWS = "CSV import is limited to 250 link rows per upload."
+MESSAGE_ERROR_CSV_MISSING_URL_COL = (
+    "CSV header must include an 'original_url' (or 'url') column."
+)
+MESSAGE_ERROR_QR_ZIP_EMPTY = "No accessible links matched your QR ZIP export selection."

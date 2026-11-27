@@ -165,6 +165,7 @@ async def inspect_url_reputation(
     db: AsyncSession | None = None,
     redis_client: Any = None,
     bypass_cache: bool = False,
+    blocked_domains_override: set[str] | None = None,
 ) -> UrlReputationResult:
     """Inspect URL against static malicious domains, DB blocklist, and Google Safe Browsing."""
     api_key = settings.SAFE_BROWSING_API_KEY.strip()
@@ -185,7 +186,19 @@ async def inspect_url_reputation(
             )
 
     # 2. Database custom blocklist check (Redis-cached in non-test environments)
-    if db is not None and candidates:
+    if blocked_domains_override is not None and candidates:
+        for dom in candidates:
+            if dom in blocked_domains_override:
+                return UrlReputationResult(
+                    safe=False,
+                    blocked_by="blocklist",
+                    matched_domain=dom,
+                    threat_types=["BLOCKED_DOMAIN"],
+                    safe_browsing_configured=configured,
+                    safe_browsing_status="threat",
+                    details=f"Host matches administrator blocked domain: {dom}",
+                )
+    elif db is not None and candidates:
         matched_db_domain: str | None = None
         cached_domains: list[str] | None = None
         use_cache = redis_client is not None and settings.ENVIRONMENT != "test"
@@ -330,6 +343,7 @@ async def check_url_reputation(
     host: str,
     db: AsyncSession | None = None,
     redis_client: Any = None,
+    blocked_domains_override: set[str] | None = None,
 ) -> None:
     """Enforce static/DB domain blocklists and optional Safe Browsing threat check."""
     result = await inspect_url_reputation(
@@ -338,6 +352,7 @@ async def check_url_reputation(
         db=db,
         redis_client=redis_client,
         bypass_cache=False,
+        blocked_domains_override=blocked_domains_override,
     )
     if not result.safe:
         if result.blocked_by == "static":
@@ -355,6 +370,7 @@ async def validate_and_normalize_url(
     resolver: DnsResolver | None = None,
     db: AsyncSession | None = None,
     redis_client: Any = None,
+    blocked_domains_override: set[str] | None = None,
 ) -> str:
     """Validate scheme, length, credentials, self-loops, DNS IPs, and URL reputation."""
     cleaned = (raw_url or "").strip()
@@ -427,8 +443,52 @@ async def validate_and_normalize_url(
     normalized = urlunsplit(
         (scheme, parsed.netloc, parsed.path or "", parsed.query, parsed.fragment)
     )
-    await check_url_reputation(normalized, host, db=db, redis_client=redis_client)
+    await check_url_reputation(
+        normalized,
+        host,
+        db=db,
+        redis_client=redis_client,
+        blocked_domains_override=blocked_domains_override,
+    )
     return normalized
+
+
+async def validate_and_normalize_urls_batch(
+    raw_urls: list[str],
+    *,
+    db: AsyncSession | None = None,
+    redis_client: Any = None,
+    max_concurrency: int = 10,
+) -> list[tuple[str | None, str | None]]:
+    """Validate a batch of URLs concurrently without sharing AsyncSession across tasks.
+
+    Returns a list of `(normalized_url, error_message)` matching `raw_urls` order.
+    """
+    if not raw_urls:
+        return []
+
+    blocked_set: set[str] | None = None
+    if db is not None:
+        blocked_set = set((await db.execute(select(BlockedDomain.domain))).scalars().all())
+
+    sem = asyncio.Semaphore(max(1, max_concurrency))
+
+    async def _check_one(url: str) -> tuple[str | None, str | None]:
+        async with sem:
+            try:
+                norm = await validate_and_normalize_url(
+                    url,
+                    db=None,
+                    redis_client=redis_client,
+                    blocked_domains_override=blocked_set,
+                )
+                return (norm, None)
+            except APIBadRequest as exc:
+                return (None, exc.message)
+            except Exception:
+                return (None, MESSAGE_ERROR_URL_INVALID)
+
+    return list(await asyncio.gather(*(_check_one(u) for u in raw_urls)))
 
 
 _TITLE_PATTERN = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)

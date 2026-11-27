@@ -300,6 +300,45 @@ export default function LinkAnalyticsView({ linkId }: LinkAnalyticsViewProps) {
         </CardContent>
       </Card>
 
+      {data.route_breakdown && data.route_breakdown.length > 0 && (
+        <Card>
+          <CardContent className='p-5'>
+            <Typography variant='subtitle1' fontWeight={700} className='mb-3'>
+              Routing & A/B Variant Performance
+            </Typography>
+            <Box className='grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3'>
+              {data.route_breakdown.map(item => {
+                const sharePct =
+                  data.period_clicks > 0
+                    ? Math.round((item.clicks / data.period_clicks) * 100)
+                    : 0
+                return (
+                  <Box
+                    key={item.label}
+                    className='rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5'
+                  >
+                    <Box className='flex items-center justify-between gap-2'>
+                      <Typography variant='subtitle2' fontWeight={700} noWrap>
+                        {item.label}
+                      </Typography>
+                      <Chip size='small' label={`${sharePct}%`} color='secondary' />
+                    </Box>
+                    <Box className='mt-2 flex items-baseline justify-between'>
+                      <Typography variant='h6' fontWeight={800}>
+                        {formatNumber(item.clicks)} clicks
+                      </Typography>
+                      <Typography variant='caption' color='text.secondary'>
+                        {formatNumber(item.unique_visitors)} unique
+                      </Typography>
+                    </Box>
+                  </Box>
+                )
+              })}
+            </Box>
+          </CardContent>
+        </Card>
+      )}
+
       <Grid container spacing={3}>
         <Grid item xs={12} md={6}>
           <BreakdownCard title='Top Referrers' items={data.top_referrers} />

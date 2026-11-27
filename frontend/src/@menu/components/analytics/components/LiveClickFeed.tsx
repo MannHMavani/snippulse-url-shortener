@@ -142,6 +142,16 @@ export default function LiveClickFeed({
                         sx={{ height: 20, fontSize: '0.68rem', fontWeight: 700 }}
                       />
                     )}
+                    {ev.route_label && (
+                      <Chip
+                        size='small'
+                        icon={<Icon icon='tabler:route' width={12} />}
+                        label={ev.route_label}
+                        color='secondary'
+                        variant='outlined'
+                        sx={{ height: 20, fontSize: '0.68rem', fontWeight: 600 }}
+                      />
+                    )}
                   </Box>
                   <Box className='mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--text-muted)]'>
                     <span className='inline-flex items-center gap-1'>

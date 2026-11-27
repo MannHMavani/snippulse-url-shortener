@@ -2,8 +2,10 @@ import api from '@/api/api'
 import type { ApiEnvelope } from '@/types/apiTypes'
 import type {
   AbuseReportPayload,
+  BulkCsvImportResult,
   BulkLinksPayload,
   BulkLinksResult,
+  BulkQrZipPayload,
   ClaimLinksPayload,
   ClaimLinksResult,
   ConsumeLinkPayload,
@@ -14,6 +16,7 @@ import type {
   PaginatedLinksResult,
   RedirectResult,
   ShortUrlItem,
+  TagItem,
   UnlockLinkPayload,
   UpdateLinkPayload,
   UrlMetadataResult
@@ -29,6 +32,7 @@ export async function listUserLinksAction(params: {
   offset?: number
   search?: string
   status?: LinkStatusFilter
+  tag?: string
 }): Promise<PaginatedLinksResult> {
   const response = await api.get<ApiEnvelope<PaginatedLinksResult>>('/links', { params })
   return response.data.data
@@ -115,4 +119,27 @@ export async function downloadOwnedCustomQrAction(
     responseType: 'blob'
   })
   return response.data
+}
+
+export async function importLinksCsvAction(file: File): Promise<BulkCsvImportResult> {
+  const formData = new FormData()
+  formData.append('file', file)
+  const response = await api.post<ApiEnvelope<BulkCsvImportResult>>('/links/import', formData)
+  return response.data.data
+}
+
+export async function downloadBulkQrZipAction(payload: BulkQrZipPayload): Promise<Blob> {
+  const response = await api.post('/links/qr-zip', payload, {
+    responseType: 'blob'
+  })
+  return response.data
+}
+
+export async function listTagsAction(): Promise<TagItem[]> {
+  const response = await api.get<ApiEnvelope<TagItem[]>>('/links/tags')
+  return response.data.data
+}
+
+export async function deleteTagAction(tagId: number): Promise<void> {
+  await api.delete(`/links/tags/${tagId}`)
 }

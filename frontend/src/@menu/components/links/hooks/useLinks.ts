@@ -6,6 +6,7 @@ import {
   bulkUpdateLinksAction,
   createShortLinkAction,
   deleteUserLinkAction,
+  listTagsAction,
   listUserLinksAction,
   updateUserLinkAction
 } from '@/api-actions/linkActions'
@@ -21,10 +22,19 @@ export function useLinksList(params: {
   offset: number
   search: string
   status: LinkStatusFilter
+  tag?: string
 }) {
   return useQuery({
     queryKey: ['links', params],
     queryFn: () => listUserLinksAction(params)
+  })
+}
+
+export function useTagsList(enabled: boolean = true) {
+  return useQuery({
+    queryKey: ['link-tags'],
+    queryFn: () => listTagsAction(),
+    enabled
   })
 }
 
@@ -34,6 +44,8 @@ export function useLinkMutations() {
   const invalidateAll = async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: ['links'] }),
+      queryClient.invalidateQueries({ queryKey: ['link-tags'] }),
+      queryClient.invalidateQueries({ queryKey: ['campaigns'] }),
       queryClient.invalidateQueries({ queryKey: ['analytics-overview'] }),
       queryClient.invalidateQueries({ queryKey: ['link-analytics'] })
     ])

@@ -50,6 +50,7 @@ async def publish_live_click(
     x_lat: str | None = None,
     x_lon: str | None = None,
     source: str = "direct",
+    route_label: str | None = None,
     clicked_at: datetime | None = None,
 ) -> None:
     """Broadcast anonymized live click metadata on Redis Pub/Sub for SSE listeners."""
@@ -86,6 +87,7 @@ async def publish_live_click(
         "device_type": device_type,
         "referrer_domain": referrer_domain,
         "source": source,
+        "route_label": route_label,
         "clicked_at": ts,
     }
     try:
@@ -108,6 +110,7 @@ async def enqueue_click_event(
     x_country: str | None,
     increment_counter: bool,
     source: str = "direct",
+    route_label: str | None = None,
 ) -> bool:
     """Push click telemetry onto Redis Stream; return False if fallback to direct DB is needed."""
     if redis_client is None or not hasattr(redis_client, "xadd"):
@@ -122,6 +125,7 @@ async def enqueue_click_event(
         "country": country,
         "increment_counter": "1" if increment_counter else "0",
         "source": source[:16],
+        "route_label": (route_label or "")[:80],
         "clicked_at": utc_now().isoformat(),
     }
 
@@ -202,6 +206,7 @@ async def flush_click_batch(
                         country=fields.get("country") or None,
                         increment_counter=fields.get("increment_counter") == "1",
                         source=fields.get("source") or "direct",
+                        route_label=(fields.get("route_label") or None),
                         clicked_at=datetime.fromisoformat(fields["clicked_at"]),
                     )
                 )

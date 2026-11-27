@@ -1,35 +1,45 @@
 """Link CRUD, claiming, CSV export, QR Studio, abuse reports, and redirect services."""
 
+import csv
 import io
 import re
 import secrets
 from datetime import datetime
 from typing import Any
+from urllib.parse import quote, unquote
 
 from fastapi import BackgroundTasks, Request, Response, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse
 from PIL import Image, UnidentifiedImageError
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from apps.analytics.helpers import render_csv_bytes
+from apps.analytics.helpers import parse_user_agent, render_csv_bytes
 from apps.analytics.services import invalidate_user_analytics_cache, record_click
 from apps.analytics.stream_buffer import enqueue_click_event, publish_live_click
 from apps.domains.helpers import custom_domain_cache_key, is_primary_host
 from apps.links.helpers import (
     build_short_url,
     compute_cache_ttl,
+    evaluate_smart_routing_rules,
     generate_qr_bytes,
+    generate_qr_zip_bytes,
     is_social_preview_bot,
     link_cache_key,
     negative_cache_key,
     render_og_html_response,
+    select_ab_variant,
     serialize_short_url,
 )
 from apps.links.schemas import (
     AbuseReportRequest,
+    AbVariantInput,
+    AbVariantResponse,
+    BulkCsvImportResponse,
+    BulkCsvImportRowError,
     BulkLinksRequest,
+    BulkQrZipRequest,
     ClaimLinksRequest,
     CreateLinkRequest,
     FetchMetadataRequest,
@@ -41,6 +51,10 @@ from apps.links.schemas import (
     QrEccLevel,
     QrFormat,
     QrPresetLogo,
+    RoutingMode,
+    RoutingRuleInput,
+    RoutingRuleResponse,
+    TagItem,
     UpdateLinkRequest,
     UrlMetadataResponse,
 )
@@ -48,6 +62,7 @@ from core.config import settings
 from core.constants.messages.server_errors.links import MESSAGE_SERVER_SHORTCODE_EXHAUSTED
 from core.constants.messages.success.links import (
     MESSAGE_SUCCESS_ABUSE_REPORTED,
+    MESSAGE_SUCCESS_CSV_IMPORTED,
     MESSAGE_SUCCESS_GATE_INFO_FETCHED,
     MESSAGE_SUCCESS_LINK_CONSUMED,
     MESSAGE_SUCCESS_LINK_CREATED,
@@ -59,11 +74,19 @@ from core.constants.messages.success.links import (
     MESSAGE_SUCCESS_LINKS_CLAIMED,
     MESSAGE_SUCCESS_LINKS_FETCHED,
     MESSAGE_SUCCESS_METADATA_FETCHED,
+    MESSAGE_SUCCESS_TAG_DELETED,
+    MESSAGE_SUCCESS_TAGS_FETCHED,
 )
 from core.constants.messages.validation_errors.links import (
+    MESSAGE_ERROR_AB_LABELS_UNIQUE,
+    MESSAGE_ERROR_AB_VARIANTS_REQUIRED,
+    MESSAGE_ERROR_AB_WEIGHTS_SUM,
     MESSAGE_ERROR_ALIAS_AUTH_REQUIRED,
     MESSAGE_ERROR_ALIAS_TAKEN,
     MESSAGE_ERROR_CLAIM_INVALID,
+    MESSAGE_ERROR_CSV_INVALID,
+    MESSAGE_ERROR_CSV_MISSING_URL_COL,
+    MESSAGE_ERROR_CSV_TOO_MANY_ROWS,
     MESSAGE_ERROR_EXPIRATION_PAST,
     MESSAGE_ERROR_LINK_EXPIRED,
     MESSAGE_ERROR_LINK_LIMIT_REACHED,
@@ -79,7 +102,11 @@ from core.constants.messages.validation_errors.links import (
     MESSAGE_ERROR_PASSWORD_AUTH_REQUIRED,
     MESSAGE_ERROR_QR_LOGO_INVALID,
     MESSAGE_ERROR_QR_LOGO_TOO_LARGE,
+    MESSAGE_ERROR_QR_ZIP_EMPTY,
+    MESSAGE_ERROR_ROUTING_RULES_REQUIRED,
     MESSAGE_ERROR_SCHEDULE_INVALID,
+    MESSAGE_ERROR_TAG_NOT_FOUND,
+    MESSAGE_ERROR_TAGS_LIMIT,
     MESSAGE_ERROR_TURNSTILE_FAILED,
 )
 from core.constants.reserved_slugs import RESERVED_SLUGS, STRING_JSON
@@ -88,13 +115,27 @@ from core.dependencies.rate_limit import (
     record_unlock_failure,
 )
 from core.helpers.base import ensure_utc, extract_client_ip, extract_request_host, utc_now
+from core.helpers.geoip import resolve_country_code
 from core.helpers.jwt import create_link_unlock_token, verify_link_unlock_token
 from core.helpers.security import hash_ip, hash_password, sha256_hex, verify_password
 from core.helpers.shortcode import generate_short_code, normalize_and_validate_alias
 from core.helpers.turnstile import verify_turnstile_token
-from core.helpers.url_validator import fetch_safe_url_metadata, validate_and_normalize_url
+from core.helpers.url_validator import (
+    fetch_safe_url_metadata,
+    validate_and_normalize_url,
+    validate_and_normalize_urls_batch,
+)
 from core.logging_config import Log
-from core.models import AbuseReport, CustomDomain, ShortUrl, User
+from core.models import (
+    AbuseReport,
+    CustomDomain,
+    LinkAbVariant,
+    LinkRoutingRule,
+    ShortUrl,
+    ShortUrlTag,
+    Tag,
+    User,
+)
 from core.redis import cache_delete_key, cache_get_json, cache_get_many_json, cache_set_json
 from core.response import (
     APIBadRequest,
@@ -110,6 +151,229 @@ from core.response import (
 MAX_SHORTCODE_ATTEMPTS = 5
 _SHORT_CODE_SYNTAX = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_LOGO_BYTES = 512 * 1024  # 512 KB
+_MAX_CSV_BYTES = 1024 * 1024  # 1 MB
+_MAX_CSV_ROWS = 250
+_AB_COOKIE_TTL_SECONDS = 7 * 24 * 3600
+_TAG_SLUG_SANITIZER = re.compile(r"[^a-z0-9_-]+")
+_TAG_COLORS = ("#6366F1", "#10B981", "#F59E0B", "#EC4899", "#0EA5E9", "#8B5CF6")
+
+
+def _normalize_tag_names(raw_tags: list[str] | None) -> list[str]:
+    if not raw_tags:
+        return []
+    cleaned: list[str] = []
+    for item in raw_tags:
+        slug = _TAG_SLUG_SANITIZER.sub("-", str(item).strip().lower()).strip("-")[:40]
+        if slug and slug not in cleaned:
+            cleaned.append(slug)
+    if len(cleaned) > 10:
+        raise APIBadRequest(MESSAGE_ERROR_TAGS_LIMIT, error_code="TOO_MANY_TAGS")
+    return cleaned
+
+
+async def _validate_and_prepare_routing(
+    db: AsyncSession,
+    redis_client: Any,
+    routing_mode: RoutingMode,
+    routing_rules: list[RoutingRuleInput],
+    ab_variants: list[AbVariantInput],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Validate routing rules or A/B variants and SSRF-normalize all target URLs."""
+    if routing_mode == "standard":
+        return [], []
+
+    if routing_mode == "smart":
+        if not (1 <= len(routing_rules) <= 20):
+            raise APIBadRequest(
+                MESSAGE_ERROR_ROUTING_RULES_REQUIRED,
+                error_code="INVALID_ROUTING_RULES",
+            )
+        urls = [r.target_url for r in routing_rules]
+        results = await validate_and_normalize_urls_batch(
+            urls, db=db, redis_client=redis_client
+        )
+        prepared_rules: list[dict[str, Any]] = []
+        for idx, (rule, (norm_url, err)) in enumerate(zip(routing_rules, results, strict=True)):
+            if err or not norm_url:
+                raise APIBadRequest(
+                    err or "Invalid smart routing target URL.",
+                    error_code="INVALID_ROUTING_TARGET_URL",
+                )
+            prepared_rules.append(
+                {
+                    "priority": idx,
+                    "label": rule.label,
+                    "countries": rule.countries,
+                    "os_list": rule.os_list,
+                    "device_types": rule.device_types,
+                    "target_url": norm_url,
+                }
+            )
+        return prepared_rules, []
+
+    if routing_mode == "ab_test":
+        if not (2 <= len(ab_variants) <= 5):
+            raise APIBadRequest(
+                MESSAGE_ERROR_AB_VARIANTS_REQUIRED,
+                error_code="INVALID_AB_VARIANTS",
+            )
+        if sum(v.weight for v in ab_variants) != 100:
+            raise APIBadRequest(
+                MESSAGE_ERROR_AB_WEIGHTS_SUM,
+                error_code="INVALID_AB_WEIGHTS",
+            )
+        labels_lower = [v.label.strip().lower() for v in ab_variants]
+        if len(set(labels_lower)) != len(labels_lower):
+            raise APIBadRequest(
+                MESSAGE_ERROR_AB_LABELS_UNIQUE,
+                error_code="DUPLICATE_AB_LABELS",
+            )
+        urls = [v.target_url for v in ab_variants]
+        results = await validate_and_normalize_urls_batch(
+            urls, db=db, redis_client=redis_client
+        )
+        prepared_variants: list[dict[str, Any]] = []
+        for var, (norm_url, err) in zip(ab_variants, results, strict=True):
+            if err or not norm_url:
+                raise APIBadRequest(
+                    err or "Invalid A/B variant target URL.",
+                    error_code="INVALID_AB_TARGET_URL",
+                )
+            prepared_variants.append(
+                {
+                    "label": var.label,
+                    "weight": var.weight,
+                    "target_url": norm_url,
+                }
+            )
+        return [], prepared_variants
+
+    return [], []
+
+
+async def _sync_link_routing_and_variants(
+    db: AsyncSession,
+    link_id: int,
+    routing_mode: RoutingMode,
+    rules_data: list[dict[str, Any]],
+    variants_data: list[dict[str, Any]],
+) -> None:
+    await db.execute(delete(LinkRoutingRule).where(LinkRoutingRule.short_url_id == link_id))
+    await db.execute(delete(LinkAbVariant).where(LinkAbVariant.short_url_id == link_id))
+
+    if routing_mode == "smart":
+        for rule in rules_data:
+            db.add(LinkRoutingRule(short_url_id=link_id, **rule))
+    elif routing_mode == "ab_test":
+        for var in variants_data:
+            db.add(LinkAbVariant(short_url_id=link_id, **var))
+
+
+async def _sync_link_tags(
+    db: AsyncSession,
+    link_id: int,
+    user_id: int,
+    tag_names: list[str],
+) -> list[TagItem]:
+    """Upsert user-scoped Tag rows and synchronize ShortUrlTag associations."""
+    await db.execute(delete(ShortUrlTag).where(ShortUrlTag.short_url_id == link_id))
+    if not tag_names:
+        return []
+
+    existing_rows = list(
+        (
+            await db.execute(
+                select(Tag).where(Tag.user_id == user_id, Tag.name.in_(tag_names))
+            )
+        )
+        .scalars()
+        .all()
+    )
+    existing_by_name = {t.name: t for t in existing_rows}
+
+    result_tags: list[Tag] = []
+    for idx, name in enumerate(tag_names):
+        tag_obj = existing_by_name.get(name)
+        if tag_obj is None:
+            color = _TAG_COLORS[(abs(hash(name)) + idx) % len(_TAG_COLORS)]
+            tag_obj = Tag(user_id=user_id, name=name, color=color)
+            db.add(tag_obj)
+            await db.flush()
+            existing_by_name[name] = tag_obj
+        result_tags.append(tag_obj)
+
+    for tag_obj in result_tags:
+        db.add(ShortUrlTag(short_url_id=link_id, tag_id=tag_obj.id))
+
+    return [TagItem(id=t.id, name=t.name, color=t.color) for t in result_tags]
+
+
+async def _hydrate_links_metadata(
+    db: AsyncSession,
+    link_ids: list[int],
+) -> tuple[
+    dict[int, list[RoutingRuleResponse]],
+    dict[int, list[AbVariantResponse]],
+    dict[int, list[TagItem]],
+]:
+    """Batch-fetch routing rules, A/B variants, and tags in 3 IN queries (zero N+1)."""
+    rules_map: dict[int, list[RoutingRuleResponse]] = {lid: [] for lid in link_ids}
+    variants_map: dict[int, list[AbVariantResponse]] = {lid: [] for lid in link_ids}
+    tags_map: dict[int, list[TagItem]] = {lid: [] for lid in link_ids}
+    if not link_ids:
+        return rules_map, variants_map, tags_map
+
+    rule_rows = (
+        (
+            await db.execute(
+                select(LinkRoutingRule)
+                .where(LinkRoutingRule.short_url_id.in_(link_ids))
+                .order_by(LinkRoutingRule.priority.asc(), LinkRoutingRule.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for r in rule_rows:
+        rules_map[r.short_url_id].append(
+            RoutingRuleResponse(
+                priority=r.priority,
+                label=r.label,
+                countries=list(r.countries or []),
+                os_list=list(r.os_list or []),
+                device_types=list(r.device_types or []),
+                target_url=r.target_url,
+            )
+        )
+
+    var_rows = (
+        (
+            await db.execute(
+                select(LinkAbVariant)
+                .where(LinkAbVariant.short_url_id.in_(link_ids))
+                .order_by(LinkAbVariant.id.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for v in var_rows:
+        variants_map[v.short_url_id].append(
+            AbVariantResponse(label=v.label, weight=v.weight, target_url=v.target_url)
+        )
+
+    tag_rows = (
+        await db.execute(
+            select(ShortUrlTag.short_url_id, Tag)
+            .join(Tag, Tag.id == ShortUrlTag.tag_id)
+            .where(ShortUrlTag.short_url_id.in_(link_ids))
+            .order_by(Tag.name.asc())
+        )
+    ).all()
+    for link_id, tag_obj in tag_rows:
+        tags_map[link_id].append(TagItem(id=tag_obj.id, name=tag_obj.name, color=tag_obj.color))
+
+    return rules_map, variants_map, tags_map
 
 
 def _escape_like(term: str) -> str:
@@ -183,6 +447,11 @@ async def create_short_link(
                 MESSAGE_ERROR_OG_AUTH_REQUIRED,
                 error_code="OG_AUTH_REQUIRED",
             )
+        if payload.routing_mode != "standard" or payload.tags:
+            raise APIForbidden(
+                "Smart routing, A/B testing, and campaign tags require an authenticated account",
+                error_code="ROUTING_AUTH_REQUIRED",
+            )
         turnstile_ok = await verify_turnstile_token(payload.turnstile_token, client_ip)
         if not turnstile_ok:
             raise APIBadRequest(MESSAGE_ERROR_TURNSTILE_FAILED, error_code="TURNSTILE_FAILED")
@@ -244,6 +513,16 @@ async def create_short_link(
     # One-time links auto-set max_clicks = 1
     max_clicks = 1 if payload.is_one_time else payload.max_clicks
 
+    # Tier 2: Smart routing / A/B split testing & campaign tags
+    rules_data, variants_data = await _validate_and_prepare_routing(
+        db,
+        redis_client,
+        payload.routing_mode,
+        payload.routing_rules,
+        payload.ab_variants,
+    )
+    tag_names = _normalize_tag_names(payload.tags) if current_user is not None else []
+
     raw_claim_token: str | None = None
     claim_token_hash: str | None = None
     if current_user is None:
@@ -283,15 +562,26 @@ async def create_short_link(
             og_title=payload.og_title,
             og_description=payload.og_description,
             og_image_url=normalized_og_image,
+            routing_mode=payload.routing_mode,
         )
         db.add(link)
         try:
+            await db.flush()
+            await _sync_link_routing_and_variants(
+                db, link.id, payload.routing_mode, rules_data, variants_data
+            )
+            created_tags = (
+                await _sync_link_tags(db, link.id, current_user.id, tag_names)
+                if current_user is not None
+                else []
+            )
             await db.commit()
         except IntegrityError as exc:
             await db.rollback()
             raise APIConflict(MESSAGE_ERROR_ALIAS_TAKEN, error_code="ALIAS_ALREADY_EXISTS") from exc
     else:
         link = None
+        created_tags = []
         for _ in range(MAX_SHORTCODE_ATTEMPTS):
             candidate = generate_short_code()
             if candidate.lower() in RESERVED_SLUGS:
@@ -315,9 +605,18 @@ async def create_short_link(
                 og_title=payload.og_title if current_user else None,
                 og_description=payload.og_description if current_user else None,
                 og_image_url=normalized_og_image if current_user else None,
+                routing_mode=payload.routing_mode if current_user else "standard",
             )
             db.add(attempt)
             try:
+                await db.flush()
+                if current_user is not None:
+                    await _sync_link_routing_and_variants(
+                        db, attempt.id, payload.routing_mode, rules_data, variants_data
+                    )
+                    created_tags = await _sync_link_tags(
+                        db, attempt.id, current_user.id, tag_names
+                    )
                 await db.commit()
                 link = attempt
                 break
@@ -365,6 +664,10 @@ async def create_short_link(
         og_title=link.og_title,
         og_description=link.og_description,
         og_image_url=link.og_image_url,
+        routing_mode=link.routing_mode,
+        routing_rules=[RoutingRuleResponse(**r) for r in rules_data],
+        ab_variants=[AbVariantResponse(**v) for v in variants_data],
+        tags=created_tags,
         created_at=link.created_at,
     )
     return APIResponse(
@@ -381,10 +684,22 @@ async def list_user_links(
     offset: int = 0,
     search: str | None = None,
     status_filter: LinkStatusFilter = "all",
+    tag: str | None = None,
 ) -> APIResponse:
     """List paginated links strictly owned by user_id with optional filtering."""
     now = utc_now()
     filters: list[Any] = [ShortUrl.user_id == user_id, ShortUrl.deleted.is_(False)]
+
+    if tag and tag.strip():
+        clean_tag = _TAG_SLUG_SANITIZER.sub("-", tag.strip().lower()).strip("-")[:40]
+        if clean_tag:
+            filters.append(
+                ShortUrl.id.in_(
+                    select(ShortUrlTag.short_url_id)
+                    .join(Tag, Tag.id == ShortUrlTag.tag_id)
+                    .where(Tag.user_id == user_id, Tag.name == clean_tag)
+                )
+            )
 
     if search and search.strip():
         escaped = f"%{_escape_like(search.strip())}%"
@@ -438,7 +753,18 @@ async def list_user_links(
         .offset(offset)
     )
     rows = (await db.execute(stmt)).all()
-    links = [serialize_short_url(link, domain_name=domain_name) for link, domain_name in rows]
+    link_ids = [link.id for link, _ in rows]
+    rules_map, variants_map, tags_map = await _hydrate_links_metadata(db, link_ids)
+    links = [
+        serialize_short_url(
+            link,
+            domain_name=domain_name,
+            routing_rules=rules_map.get(link.id),
+            ab_variants=variants_map.get(link.id),
+            tags=tags_map.get(link.id),
+        )
+        for link, domain_name in rows
+    ]
 
     paginated = PaginatedLinksResponse(
         items=links,
@@ -465,7 +791,18 @@ async def export_user_links_csv(db: AsyncSession, user_id: int) -> Response:
         .order_by(ShortUrl.created_at.desc())
     )
     rows = (await db.execute(stmt)).all()
-    links = [serialize_short_url(link, domain_name=domain_name) for link, domain_name in rows]
+    link_ids = [link.id for link, _ in rows]
+    rules_map, variants_map, tags_map = await _hydrate_links_metadata(db, link_ids)
+    links = [
+        serialize_short_url(
+            link,
+            domain_name=domain_name,
+            routing_rules=rules_map.get(link.id),
+            ab_variants=variants_map.get(link.id),
+            tags=tags_map.get(link.id),
+        )
+        for link, domain_name in rows
+    ]
 
     headers = [
         "short_code",
@@ -532,9 +869,16 @@ async def get_user_link(db: AsyncSession, link_id: int, user_id: int) -> APIResp
     if row is None:
         raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
     link, domain_name = row
+    rules_map, variants_map, tags_map = await _hydrate_links_metadata(db, [link.id])
     return APIResponse(
         message=MESSAGE_SUCCESS_LINK_FETCHED,
-        data=serialize_short_url(link, domain_name=domain_name).model_dump(mode=STRING_JSON),
+        data=serialize_short_url(
+            link,
+            domain_name=domain_name,
+            routing_rules=rules_map.get(link.id),
+            ab_variants=variants_map.get(link.id),
+            tags=tags_map.get(link.id),
+        ).model_dump(mode=STRING_JSON),
     )
 
 
@@ -633,6 +977,70 @@ async def update_user_link(
                 error_code="INVALID_OG_IMAGE_URL",
             ) from exc
 
+    # Tier 2: Routing Mode / Rules / A/B Variants & Tags update
+    routing_updated = (
+        payload.routing_mode is not None
+        or payload.routing_rules is not None
+        or payload.ab_variants is not None
+    )
+    if routing_updated:
+        next_mode = payload.routing_mode or link.routing_mode
+        if next_mode == "standard":
+            link.routing_mode = "standard"
+            await _sync_link_routing_and_variants(db, link.id, "standard", [], [])
+        else:
+            rules_in = payload.routing_rules or []
+            variants_in = payload.ab_variants or []
+            if next_mode == "smart" and payload.routing_rules is None:
+                existing_rules = (
+                    (
+                        await db.execute(
+                            select(LinkRoutingRule)
+                            .where(LinkRoutingRule.short_url_id == link.id)
+                            .order_by(LinkRoutingRule.priority.asc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                rules_in = [
+                    RoutingRuleInput(
+                        label=r.label,
+                        countries=list(r.countries or []),
+                        os_list=list(r.os_list or []),
+                        device_types=list(r.device_types or []),
+                        target_url=r.target_url,
+                    )
+                    for r in existing_rules
+                ]
+            if next_mode == "ab_test" and payload.ab_variants is None:
+                existing_vars = (
+                    (
+                        await db.execute(
+                            select(LinkAbVariant)
+                            .where(LinkAbVariant.short_url_id == link.id)
+                            .order_by(LinkAbVariant.id.asc())
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                variants_in = [
+                    AbVariantInput(label=v.label, weight=v.weight, target_url=v.target_url)
+                    for v in existing_vars
+                ]
+            rules_data, variants_data = await _validate_and_prepare_routing(
+                db, redis_client, next_mode, rules_in, variants_in
+            )
+            link.routing_mode = next_mode
+            await _sync_link_routing_and_variants(
+                db, link.id, next_mode, rules_data, variants_data
+            )
+
+    if payload.tags is not None:
+        tag_names = _normalize_tag_names(payload.tags)
+        await _sync_link_tags(db, link.id, user_id, tag_names)
+
     db.add(link)
     await db.commit()
     await db.refresh(link)
@@ -644,11 +1052,18 @@ async def update_user_link(
         dom_stmt = select(CustomDomain.domain).where(CustomDomain.id == link.domain_id)
         domain_name = (await db.execute(dom_stmt)).scalar_one_or_none()
 
+    rules_map, variants_map, tags_map = await _hydrate_links_metadata(db, [link.id])
     Log.info("Short link updated", extra={"link_id": link.id, "short_code": link.short_code})
 
     return APIResponse(
         message=MESSAGE_SUCCESS_LINK_UPDATED,
-        data=serialize_short_url(link, domain_name=domain_name).model_dump(mode=STRING_JSON),
+        data=serialize_short_url(
+            link,
+            domain_name=domain_name,
+            routing_rules=rules_map.get(link.id),
+            ab_variants=variants_map.get(link.id),
+            tags=tags_map.get(link.id),
+        ).model_dump(mode=STRING_JSON),
     )
 
 
@@ -937,7 +1352,12 @@ async def get_public_link_qr(
     )
 
 
-def _serialize_cache_entry(link: ShortUrl) -> dict[str, Any]:
+def _serialize_cache_entry(
+    link: ShortUrl,
+    *,
+    routing_rules: list[dict[str, Any]] | None = None,
+    ab_variants: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Serialize minimal redirect fields for Redis storage."""
     return {
         "id": link.id,
@@ -956,7 +1376,115 @@ def _serialize_cache_entry(link: ShortUrl) -> dict[str, Any]:
         "og_title": link.og_title,
         "og_description": link.og_description,
         "og_image_url": link.og_image_url,
+        "routing_mode": link.routing_mode or "standard",
+        "routing_rules": routing_rules or [],
+        "ab_variants": ab_variants or [],
     }
+
+
+async def _load_link_routing_dicts(
+    db: AsyncSession,
+    link: ShortUrl,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Load routing rules or A/B variants only when routing_mode is non-standard."""
+    mode = link.routing_mode or "standard"
+    if mode == "smart":
+        rows = (
+            (
+                await db.execute(
+                    select(LinkRoutingRule)
+                    .where(LinkRoutingRule.short_url_id == link.id)
+                    .order_by(LinkRoutingRule.priority.asc(), LinkRoutingRule.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [r.to_cache_dict() for r in rows], []
+    if mode == "ab_test":
+        rows = (
+            (
+                await db.execute(
+                    select(LinkAbVariant)
+                    .where(LinkAbVariant.short_url_id == link.id)
+                    .order_by(LinkAbVariant.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [], [v.to_cache_dict() for v in rows]
+    return [], []
+
+
+def _extract_geo_and_ua_headers(request: Request) -> dict[str, Any]:
+    """Extract normalized client IP, User-Agent, Referer, and geo headers."""
+    user_agent = request.headers.get("User-Agent")
+    referer = request.headers.get("Referer")
+    client_ip = extract_client_ip(request)
+    raw_upstream_country = (
+        request.headers.get("X-Vercel-IP-Country") or request.headers.get("X-Country-Code")
+    )
+    has_valid_upstream_geo = bool(
+        raw_upstream_country
+        and len(raw_upstream_country.strip()) == 2
+        and raw_upstream_country.strip().isalpha()
+        and raw_upstream_country.strip().upper() not in {"XX", "T1"}
+    )
+    return {
+        "user_agent": user_agent,
+        "referer": referer,
+        "client_ip": client_ip,
+        "cf_country": None if has_valid_upstream_geo else request.headers.get("CF-IPCountry"),
+        "x_country": raw_upstream_country if has_valid_upstream_geo else None,
+        "cf_city": None if has_valid_upstream_geo else request.headers.get("CF-IPCity"),
+        "cf_lat": None if has_valid_upstream_geo else request.headers.get("CF-IPLatitude"),
+        "cf_lon": None if has_valid_upstream_geo else request.headers.get("CF-IPLongitude"),
+        "x_city": request.headers.get("X-Vercel-IP-City") or request.headers.get("X-Geo-City"),
+        "x_lat": request.headers.get("X-Vercel-IP-Latitude") or request.headers.get("X-Geo-Lat"),
+        "x_lon": request.headers.get("X-Vercel-IP-Longitude") or request.headers.get("X-Geo-Lon"),
+    }
+
+
+def _resolve_destination_for_request(
+    *,
+    link_id: int,
+    original_url: str,
+    routing_mode: str,
+    routing_rules: list[dict[str, Any]],
+    ab_variants: list[dict[str, Any]],
+    request: Request,
+    geo_ctx: dict[str, Any],
+) -> tuple[str, str | None, bool]:
+    """Compute final redirect destination, route_label, and A/B cookie flag."""
+    if routing_mode == "smart" and routing_rules:
+        _, os_name, device_type = parse_user_agent(geo_ctx["user_agent"])
+        country = resolve_country_code(
+            geo_ctx["client_ip"],
+            geo_ctx["cf_country"],
+            geo_ctx["x_country"],
+        )
+        matched_url, matched_label = evaluate_smart_routing_rules(
+            routing_rules,
+            country=country,
+            os_name=os_name,
+            device_type=device_type,
+        )
+        if matched_url:
+            return matched_url, matched_label, False
+        return original_url, None, False
+
+    if routing_mode == "ab_test" and ab_variants:
+        raw_cookie = request.cookies.get(f"ab_var_{link_id}")
+        existing_var = unquote(raw_cookie.strip('"')) if raw_cookie else None
+        var_url, var_label, should_set_cookie = select_ab_variant(
+            ab_variants,
+            existing_cookie_label=existing_var,
+        )
+        if var_url:
+            return var_url, var_label, should_set_cookie
+
+    return original_url, None, False
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
@@ -1052,6 +1580,9 @@ async def resolve_and_redirect(
         og_title = cached.get("og_title")
         og_description = cached.get("og_description")
         og_image_url = cached.get("og_image_url")
+        routing_mode = str(cached.get("routing_mode") or "standard")
+        routing_rules = list(cached.get("routing_rules") or [])
+        ab_variants = list(cached.get("ab_variants") or [])
     else:
         domain_cond = (
             ShortUrl.domain_id == domain_id
@@ -1093,11 +1624,22 @@ async def resolve_and_redirect(
         og_title = link.og_title
         og_description = link.og_description
         og_image_url = link.og_image_url
+        routing_mode = link.routing_mode or "standard"
+        routing_rules, ab_variants = await _load_link_routing_dicts(db, link)
 
         if is_active:
             ttl = compute_cache_ttl(expires_at)
             if ttl > 0:
-                await cache_set_json(redis_client, cache_key, _serialize_cache_entry(link), ttl)
+                await cache_set_json(
+                    redis_client,
+                    cache_key,
+                    _serialize_cache_entry(
+                        link,
+                        routing_rules=routing_rules,
+                        ab_variants=ab_variants,
+                    ),
+                    ttl,
+                )
 
     if not is_active:
         raise APIGone(
@@ -1204,37 +1746,29 @@ async def resolve_and_redirect(
             await cache_delete_key(redis_client, cache_key)
         increment_in_background = False
 
-    # 5. Click Telemetry Queueing
-    referer = request.headers.get("Referer")
-    client_ip = extract_client_ip(request)
-    raw_upstream_country = (
-        request.headers.get("X-Vercel-IP-Country") or request.headers.get("X-Country-Code")
+    # 5. Resolve Smart Routing / A/B Split Variant & Queue Telemetry
+    geo_ctx = _extract_geo_and_ua_headers(request)
+    target_url, route_label, should_set_ab_cookie = _resolve_destination_for_request(
+        link_id=link_id,
+        original_url=original_url,
+        routing_mode=routing_mode,
+        routing_rules=routing_rules,
+        ab_variants=ab_variants,
+        request=request,
+        geo_ctx=geo_ctx,
     )
-    has_valid_upstream_geo = bool(
-        raw_upstream_country
-        and len(raw_upstream_country.strip()) == 2
-        and raw_upstream_country.strip().isalpha()
-        and raw_upstream_country.strip().upper() not in {"XX", "T1"}
-    )
-    cf_country = None if has_valid_upstream_geo else request.headers.get("CF-IPCountry")
-    x_country = raw_upstream_country if has_valid_upstream_geo else None
-    cf_city = None if has_valid_upstream_geo else request.headers.get("CF-IPCity")
-    cf_lat = None if has_valid_upstream_geo else request.headers.get("CF-IPLatitude")
-    cf_lon = None if has_valid_upstream_geo else request.headers.get("CF-IPLongitude")
-    x_city = request.headers.get("X-Vercel-IP-City") or request.headers.get("X-Geo-City")
-    x_lat = request.headers.get("X-Vercel-IP-Latitude") or request.headers.get("X-Geo-Lat")
-    x_lon = request.headers.get("X-Vercel-IP-Longitude") or request.headers.get("X-Geo-Lon")
 
     queued = await enqueue_click_event(
         redis_client,
         short_url_id=link_id,
-        user_agent=user_agent,
-        referer=referer,
-        client_ip=client_ip,
-        cf_country=cf_country,
-        x_country=x_country,
+        user_agent=geo_ctx["user_agent"],
+        referer=geo_ctx["referer"],
+        client_ip=geo_ctx["client_ip"],
+        cf_country=geo_ctx["cf_country"],
+        x_country=geo_ctx["x_country"],
         increment_counter=increment_in_background,
         source=click_source,
+        route_label=route_label,
     )
     await publish_live_click(
         redis_client,
@@ -1244,18 +1778,19 @@ async def resolve_and_redirect(
         domain_id=domain_id,
         domain=resolved_domain,
         title=link_title,
-        user_agent=user_agent,
-        referer=referer,
-        client_ip=client_ip,
-        cf_country=cf_country,
-        x_country=x_country,
-        cf_city=cf_city,
-        x_city=x_city,
-        cf_lat=cf_lat,
-        cf_lon=cf_lon,
-        x_lat=x_lat,
-        x_lon=x_lon,
+        user_agent=geo_ctx["user_agent"],
+        referer=geo_ctx["referer"],
+        client_ip=geo_ctx["client_ip"],
+        cf_country=geo_ctx["cf_country"],
+        x_country=geo_ctx["x_country"],
+        cf_city=geo_ctx["cf_city"],
+        x_city=geo_ctx["x_city"],
+        cf_lat=geo_ctx["cf_lat"],
+        cf_lon=geo_ctx["cf_lon"],
+        x_lat=geo_ctx["x_lat"],
+        x_lon=geo_ctx["x_lon"],
         source=click_source,
+        route_label=route_label,
         clicked_at=now,
     )
     if not queued:
@@ -1263,20 +1798,31 @@ async def resolve_and_redirect(
             record_click,
             session_factory,
             link_id,
-            user_agent,
-            referer,
-            client_ip,
-            cf_country,
-            x_country,
+            geo_ctx["user_agent"],
+            geo_ctx["referer"],
+            geo_ctx["client_ip"],
+            geo_ctx["cf_country"],
+            geo_ctx["x_country"],
             increment_in_background,
             source=click_source,
+            route_label=route_label,
         )
 
-    return RedirectResponse(
-        url=original_url,
+    redirect_res = RedirectResponse(
+        url=target_url,
         status_code=302,
         headers={"Cache-Control": "no-store"},
     )
+    if should_set_ab_cookie and route_label:
+        redirect_res.set_cookie(
+            key=f"ab_var_{link_id}",
+            value=quote(route_label, safe=""),
+            max_age=_AB_COOKIE_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=settings.cookie_secure,
+        )
+    return redirect_res
 
 
 async def get_link_gate_info(
@@ -1494,37 +2040,30 @@ async def unlock_protected_link(
         ttl_seconds=settings.LINK_UNLOCK_COOKIE_EXPIRE_SECONDS,
     )
 
-    # Queue click telemetry with source attribution
-    user_agent = request.headers.get("User-Agent")
-    referer = request.headers.get("Referer")
-    raw_upstream_country = (
-        request.headers.get("X-Vercel-IP-Country") or request.headers.get("X-Country-Code")
+    # Resolve Smart Routing / A/B Split Variant & Queue telemetry
+    routing_rules, ab_variants = await _load_link_routing_dicts(db, link)
+    geo_ctx = _extract_geo_and_ua_headers(request)
+    target_url, route_label, should_set_ab_cookie = _resolve_destination_for_request(
+        link_id=link.id,
+        original_url=link.original_url,
+        routing_mode=link.routing_mode or "standard",
+        routing_rules=routing_rules,
+        ab_variants=ab_variants,
+        request=request,
+        geo_ctx=geo_ctx,
     )
-    has_valid_upstream_geo = bool(
-        raw_upstream_country
-        and len(raw_upstream_country.strip()) == 2
-        and raw_upstream_country.strip().isalpha()
-        and raw_upstream_country.strip().upper() not in {"XX", "T1"}
-    )
-    cf_country = None if has_valid_upstream_geo else request.headers.get("CF-IPCountry")
-    x_country = raw_upstream_country if has_valid_upstream_geo else None
-    cf_city = None if has_valid_upstream_geo else request.headers.get("CF-IPCity")
-    cf_lat = None if has_valid_upstream_geo else request.headers.get("CF-IPLatitude")
-    cf_lon = None if has_valid_upstream_geo else request.headers.get("CF-IPLongitude")
-    x_city = request.headers.get("X-Vercel-IP-City") or request.headers.get("X-Geo-City")
-    x_lat = request.headers.get("X-Vercel-IP-Latitude") or request.headers.get("X-Geo-Lat")
-    x_lon = request.headers.get("X-Vercel-IP-Longitude") or request.headers.get("X-Geo-Lon")
 
     queued = await enqueue_click_event(
         redis_client,
         short_url_id=link.id,
-        user_agent=user_agent,
-        referer=referer,
-        client_ip=client_ip,
-        cf_country=cf_country,
-        x_country=x_country,
+        user_agent=geo_ctx["user_agent"],
+        referer=geo_ctx["referer"],
+        client_ip=geo_ctx["client_ip"],
+        cf_country=geo_ctx["cf_country"],
+        x_country=geo_ctx["x_country"],
         increment_counter=increment_in_background,
         source=payload.source,
+        route_label=route_label,
     )
     await publish_live_click(
         redis_client,
@@ -1534,18 +2073,19 @@ async def unlock_protected_link(
         domain_id=link.domain_id,
         domain=None,
         title=link.title,
-        user_agent=user_agent,
-        referer=referer,
-        client_ip=client_ip,
-        cf_country=cf_country,
-        x_country=x_country,
-        cf_city=cf_city,
-        x_city=x_city,
-        cf_lat=cf_lat,
-        cf_lon=cf_lon,
-        x_lat=x_lat,
-        x_lon=x_lon,
+        user_agent=geo_ctx["user_agent"],
+        referer=geo_ctx["referer"],
+        client_ip=geo_ctx["client_ip"],
+        cf_country=geo_ctx["cf_country"],
+        x_country=geo_ctx["x_country"],
+        cf_city=geo_ctx["cf_city"],
+        x_city=geo_ctx["x_city"],
+        cf_lat=geo_ctx["cf_lat"],
+        cf_lon=geo_ctx["cf_lon"],
+        x_lat=geo_ctx["x_lat"],
+        x_lon=geo_ctx["x_lon"],
         source=payload.source,
+        route_label=route_label,
         clicked_at=now,
     )
     if not queued:
@@ -1553,18 +2093,19 @@ async def unlock_protected_link(
             record_click,
             session_factory,
             link.id,
-            user_agent,
-            referer,
-            client_ip,
-            cf_country,
-            x_country,
+            geo_ctx["user_agent"],
+            geo_ctx["referer"],
+            geo_ctx["client_ip"],
+            geo_ctx["cf_country"],
+            geo_ctx["x_country"],
             increment_in_background,
             source=payload.source,
+            route_label=route_label,
         )
 
     api_response = APIResponse(
         message=MESSAGE_SUCCESS_LINK_UNLOCKED,
-        data={"redirect_url": link.original_url},
+        data={"redirect_url": target_url},
     )
     api_response.set_cookie(
         key=f"link_unlock_{link.id}",
@@ -1574,6 +2115,15 @@ async def unlock_protected_link(
         samesite="lax",
         secure=settings.cookie_secure,
     )
+    if should_set_ab_cookie and route_label:
+        api_response.set_cookie(
+            key=f"ab_var_{link.id}",
+            value=quote(route_label, safe=""),
+            max_age=_AB_COOKIE_TTL_SECONDS,
+            httponly=True,
+            samesite="lax",
+            secure=settings.cookie_secure,
+        )
     return api_response
 
 
@@ -1680,38 +2230,30 @@ async def consume_one_time_link(
     await db.commit()
     await cache_delete_key(redis_client, cache_key)
 
-    # Queue click telemetry
-    user_agent = request.headers.get("User-Agent")
-    referer = request.headers.get("Referer")
-    client_ip = extract_client_ip(request)
-    raw_upstream_country = (
-        request.headers.get("X-Vercel-IP-Country") or request.headers.get("X-Country-Code")
+    # Resolve Smart Routing / A/B Split Variant & Queue click telemetry
+    routing_rules, ab_variants = await _load_link_routing_dicts(db, link)
+    geo_ctx = _extract_geo_and_ua_headers(request)
+    target_url, route_label, _should_set_ab_cookie = _resolve_destination_for_request(
+        link_id=link.id,
+        original_url=link.original_url,
+        routing_mode=link.routing_mode or "standard",
+        routing_rules=routing_rules,
+        ab_variants=ab_variants,
+        request=request,
+        geo_ctx=geo_ctx,
     )
-    has_valid_upstream_geo = bool(
-        raw_upstream_country
-        and len(raw_upstream_country.strip()) == 2
-        and raw_upstream_country.strip().isalpha()
-        and raw_upstream_country.strip().upper() not in {"XX", "T1"}
-    )
-    cf_country = None if has_valid_upstream_geo else request.headers.get("CF-IPCountry")
-    x_country = raw_upstream_country if has_valid_upstream_geo else None
-    cf_city = None if has_valid_upstream_geo else request.headers.get("CF-IPCity")
-    cf_lat = None if has_valid_upstream_geo else request.headers.get("CF-IPLatitude")
-    cf_lon = None if has_valid_upstream_geo else request.headers.get("CF-IPLongitude")
-    x_city = request.headers.get("X-Vercel-IP-City") or request.headers.get("X-Geo-City")
-    x_lat = request.headers.get("X-Vercel-IP-Latitude") or request.headers.get("X-Geo-Lat")
-    x_lon = request.headers.get("X-Vercel-IP-Longitude") or request.headers.get("X-Geo-Lon")
 
     queued = await enqueue_click_event(
         redis_client,
         short_url_id=link.id,
-        user_agent=user_agent,
-        referer=referer,
-        client_ip=client_ip,
-        cf_country=cf_country,
-        x_country=x_country,
+        user_agent=geo_ctx["user_agent"],
+        referer=geo_ctx["referer"],
+        client_ip=geo_ctx["client_ip"],
+        cf_country=geo_ctx["cf_country"],
+        x_country=geo_ctx["x_country"],
         increment_counter=False,
         source=payload.source,
+        route_label=route_label,
     )
     await publish_live_click(
         redis_client,
@@ -1721,18 +2263,19 @@ async def consume_one_time_link(
         domain_id=link.domain_id,
         domain=None,
         title=link.title,
-        user_agent=user_agent,
-        referer=referer,
-        client_ip=client_ip,
-        cf_country=cf_country,
-        x_country=x_country,
-        cf_city=cf_city,
-        x_city=x_city,
-        cf_lat=cf_lat,
-        cf_lon=cf_lon,
-        x_lat=x_lat,
-        x_lon=x_lon,
+        user_agent=geo_ctx["user_agent"],
+        referer=geo_ctx["referer"],
+        client_ip=geo_ctx["client_ip"],
+        cf_country=geo_ctx["cf_country"],
+        x_country=geo_ctx["x_country"],
+        cf_city=geo_ctx["cf_city"],
+        x_city=geo_ctx["x_city"],
+        cf_lat=geo_ctx["cf_lat"],
+        cf_lon=geo_ctx["cf_lon"],
+        x_lat=geo_ctx["x_lat"],
+        x_lon=geo_ctx["x_lon"],
         source=payload.source,
+        route_label=route_label,
         clicked_at=now,
     )
     if not queued:
@@ -1740,18 +2283,19 @@ async def consume_one_time_link(
             record_click,
             session_factory,
             link.id,
-            user_agent,
-            referer,
-            client_ip,
-            cf_country,
-            x_country,
+            geo_ctx["user_agent"],
+            geo_ctx["referer"],
+            geo_ctx["client_ip"],
+            geo_ctx["cf_country"],
+            geo_ctx["x_country"],
             False,
             source=payload.source,
+            route_label=route_label,
         )
 
     return APIResponse(
         message=MESSAGE_SUCCESS_LINK_CONSUMED,
-        data={"redirect_url": link.original_url},
+        data={"redirect_url": target_url},
     )
 
 
@@ -1771,3 +2315,265 @@ async def fetch_link_metadata(
         message=MESSAGE_SUCCESS_METADATA_FETCHED,
         data=response_model.model_dump(mode=STRING_JSON),
     )
+
+
+async def import_links_csv(
+    db: AsyncSession,
+    redis_client: Any,
+    user_id: int,
+    file: UploadFile,
+) -> APIResponse:
+    """Batch-create up to 250 short links from a CSV file with partial-success reporting."""
+    raw_bytes = await file.read(_MAX_CSV_BYTES + 1)
+    if not raw_bytes or len(raw_bytes) > _MAX_CSV_BYTES:
+        raise APIBadRequest(MESSAGE_ERROR_CSV_INVALID, error_code="CSV_INVALID")
+
+    try:
+        text_data = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise APIBadRequest(MESSAGE_ERROR_CSV_INVALID, error_code="CSV_INVALID") from exc
+
+    reader = csv.DictReader(io.StringIO(text_data))
+    if not reader.fieldnames:
+        raise APIBadRequest(MESSAGE_ERROR_CSV_INVALID, error_code="CSV_INVALID")
+
+    norm_fields = {f.strip().lower(): f for f in reader.fieldnames if f}
+    url_col = norm_fields.get("original_url") or norm_fields.get("url")
+    if not url_col:
+        raise APIBadRequest(MESSAGE_ERROR_CSV_MISSING_URL_COL, error_code="CSV_MISSING_URL_COL")
+
+    alias_col = norm_fields.get("custom_alias") or norm_fields.get("alias")
+    title_col = norm_fields.get("title")
+    tags_col = norm_fields.get("tags")
+    max_clicks_col = norm_fields.get("max_clicks")
+
+    raw_rows = list(reader)
+    if len(raw_rows) > _MAX_CSV_ROWS:
+        raise APIBadRequest(MESSAGE_ERROR_CSV_TOO_MANY_ROWS, error_code="CSV_TOO_MANY_ROWS")
+
+    urls_to_validate = [str(r.get(url_col) or "").strip() for r in raw_rows]
+    url_results = await validate_and_normalize_urls_batch(
+        urls_to_validate, db=db, redis_client=redis_client
+    )
+
+    # Check alias syntax & DB collisions in one query
+    candidate_aliases: list[str] = []
+    for row in raw_rows:
+        raw_alias = str(row.get(alias_col) or "").strip() if alias_col else ""
+        if raw_alias:
+            candidate_aliases.append(raw_alias.lower())
+
+    taken_aliases: set[str] = set()
+    if candidate_aliases:
+        taken_rows = (
+            await db.execute(
+                select(ShortUrl.short_code).where(
+                    ShortUrl.domain_id.is_(None),
+                    ShortUrl.short_code.in_(candidate_aliases),
+                    ShortUrl.deleted.is_(False),
+                )
+            )
+        ).scalars().all()
+        taken_aliases = {str(c).lower() for c in taken_rows}
+
+    errors: list[BulkCsvImportRowError] = []
+    pending_items: list[tuple[ShortUrl, list[str]]] = []
+    seen_codes_in_batch: set[str] = set(taken_aliases)
+
+    for idx, (row, (norm_url, url_err)) in enumerate(
+        zip(raw_rows, url_results, strict=True), start=2
+    ):
+        raw_url = str(row.get(url_col) or "").strip()
+        if url_err or not norm_url:
+            errors.append(
+                BulkCsvImportRowError(
+                    row_number=idx,
+                    original_url=raw_url[:200],
+                    error=url_err or "Invalid destination URL.",
+                )
+            )
+            continue
+
+        raw_alias = str(row.get(alias_col) or "").strip() if alias_col else ""
+        short_code: str
+        is_custom = False
+        if raw_alias:
+            try:
+                short_code = normalize_and_validate_alias(raw_alias)
+            except APIBadRequest as exc:
+                errors.append(
+                    BulkCsvImportRowError(
+                        row_number=idx, original_url=raw_url[:200], error=exc.message
+                    )
+                )
+                continue
+            if short_code.lower() in seen_codes_in_batch:
+                errors.append(
+                    BulkCsvImportRowError(
+                        row_number=idx,
+                        original_url=raw_url[:200],
+                        error=MESSAGE_ERROR_ALIAS_TAKEN,
+                    )
+                )
+                continue
+            is_custom = True
+        else:
+            short_code = ""
+            for _ in range(MAX_SHORTCODE_ATTEMPTS):
+                cand = generate_short_code()
+                if cand.lower() not in RESERVED_SLUGS and cand.lower() not in seen_codes_in_batch:
+                    short_code = cand
+                    break
+            if not short_code:
+                errors.append(
+                    BulkCsvImportRowError(
+                        row_number=idx,
+                        original_url=raw_url[:200],
+                        error="Could not allocate unique short code.",
+                    )
+                )
+                continue
+
+        seen_codes_in_batch.add(short_code.lower())
+
+        parsed_max: int | None = None
+        if max_clicks_col and str(row.get(max_clicks_col) or "").strip():
+            try:
+                val = int(str(row.get(max_clicks_col)).strip())
+                if val < 1:
+                    raise ValueError
+                parsed_max = val
+            except ValueError:
+                errors.append(
+                    BulkCsvImportRowError(
+                        row_number=idx,
+                        original_url=raw_url[:200],
+                        error="max_clicks must be a positive integer.",
+                    )
+                )
+                continue
+
+        raw_tags_str = str(row.get(tags_col) or "").strip() if tags_col else ""
+        try:
+            row_tags = _normalize_tag_names(
+                [t for t in re.split(r"[;|,]", raw_tags_str) if t.strip()]
+            )
+        except APIBadRequest as exc:
+            errors.append(
+                BulkCsvImportRowError(
+                    row_number=idx, original_url=raw_url[:200], error=exc.message
+                )
+            )
+            continue
+
+        row_title = (str(row.get(title_col) or "").strip()[:200] or None) if title_col else None
+        link_obj = ShortUrl(
+            short_code=short_code,
+            domain_id=None,
+            original_url=norm_url,
+            title=row_title,
+            is_custom_alias=is_custom,
+            user_id=user_id,
+            is_active=True,
+            max_clicks=parsed_max,
+        )
+        pending_items.append((link_obj, row_tags))
+
+    created_responses: list[Any] = []
+    if pending_items:
+        for link_obj, _ in pending_items:
+            db.add(link_obj)
+        await db.flush()
+
+        for link_obj, row_tags in pending_items:
+            tag_items = (
+                await _sync_link_tags(db, link_obj.id, user_id, row_tags) if row_tags else []
+            )
+            created_responses.append(serialize_short_url(link_obj, tags=tag_items))
+
+        await db.commit()
+        for link_obj, _ in pending_items:
+            await cache_delete_key(redis_client, negative_cache_key(link_obj.short_code))
+        await invalidate_user_analytics_cache(redis_client, user_id)
+
+    payload = BulkCsvImportResponse(
+        created_count=len(created_responses),
+        failed_count=len(errors),
+        created_links=created_responses,
+        errors=errors,
+    )
+    return APIResponse(
+        message=MESSAGE_SUCCESS_CSV_IMPORTED,
+        data=payload.model_dump(mode=STRING_JSON),
+    )
+
+
+async def export_bulk_qr_zip(
+    db: AsyncSession,
+    user_id: int,
+    payload: BulkQrZipRequest,
+) -> Response:
+    """Generate and return a ZIP archive of QR codes for selected owned links."""
+    stmt = (
+        select(ShortUrl.short_code, CustomDomain.domain)
+        .outerjoin(
+            CustomDomain,
+            (ShortUrl.domain_id == CustomDomain.id) & (CustomDomain.deleted.is_not(True)),
+        )
+        .where(
+            ShortUrl.id.in_(payload.link_ids),
+            ShortUrl.user_id == user_id,
+            ShortUrl.deleted.is_not(True),
+        )
+        .order_by(ShortUrl.created_at.desc())
+    )
+    rows = list((await db.execute(stmt)).all())
+    if not rows:
+        raise APIBadRequest(MESSAGE_ERROR_QR_ZIP_EMPTY, error_code="QR_ZIP_EMPTY")
+
+    zip_bytes = generate_qr_zip_bytes(
+        [(str(code), str(dom) if dom else None) for code, dom in rows],
+        fmt=payload.format,
+        size=payload.size,
+        fg_color=payload.fg,
+        bg_color=payload.bg,
+        ecc=payload.ecc,
+        preset_logo=payload.preset_logo,
+    )
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="snippulse-qrcodes.zip"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+async def list_user_tags(db: AsyncSession, user_id: int) -> APIResponse:
+    """List all campaign tags belonging to user_id."""
+    stmt = select(Tag).where(Tag.user_id == user_id).order_by(Tag.name.asc())
+    tags = (await db.execute(stmt)).scalars().all()
+    items = [
+        TagItem(id=t.id, name=t.name, color=t.color).model_dump(mode=STRING_JSON)
+        for t in tags
+    ]
+    return APIResponse(message=MESSAGE_SUCCESS_TAGS_FETCHED, data=items)
+
+
+async def delete_user_tag(
+    db: AsyncSession,
+    redis_client: Any,
+    tag_id: int,
+    user_id: int,
+) -> APIResponse:
+    """Delete an owned campaign tag (cascades ShortUrlTag associations)."""
+    stmt = select(Tag).where(Tag.id == tag_id, Tag.user_id == user_id)
+    tag = (await db.execute(stmt)).scalar_one_or_none()
+    if tag is None:
+        raise APINotFound(MESSAGE_ERROR_TAG_NOT_FOUND, error_code="TAG_NOT_FOUND")
+    await db.delete(tag)
+    await db.commit()
+    await invalidate_user_analytics_cache(redis_client, user_id)
+    return APIResponse(message=MESSAGE_SUCCESS_TAG_DELETED, data=None)

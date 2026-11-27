@@ -17,6 +17,12 @@ export interface BreakdownItem {
   count: number
 }
 
+export interface RouteBreakdownItem {
+  label: string
+  clicks: number
+  unique_visitors: number
+}
+
 export interface AnalyticsOverviewResult {
   total_links: number
   active_links: number
@@ -57,6 +63,7 @@ export interface LinkAnalyticsResult {
   operating_systems: BreakdownItem[]
   devices: BreakdownItem[]
   countries: BreakdownItem[]
+  route_breakdown?: RouteBreakdownItem[]
 }
 
 export interface LiveClickEvent {
@@ -74,6 +81,7 @@ export interface LiveClickEvent {
   device_type: string
   referrer_domain: string | null
   source?: string
+  route_label?: string | null
   clicked_at: string
 }
 
@@ -81,4 +89,44 @@ export interface LiveSnapshotPayload {
   recent_clicks: LiveClickEvent[]
   country_counts: Record<string, number>
   unresolved_count: number
+}
+
+export interface CampaignSummaryItem {
+  id: number
+  name: string
+  color: string
+  link_count: number
+  total_clicks: number
+  period_clicks: number
+  unique_visitors: number
+}
+
+export interface CampaignTopLinkItem {
+  id: number
+  short_code: string
+  short_url: string
+  title: string | null
+  period_clicks: number
+  total_clicks: number
+}
+
+export interface CampaignAnalyticsResult {
+  tag_id: number
+  name: string
+  color: string
+  link_count: number
+  total_clicks: number
+  period_clicks: number
+  unique_visitors: number
+  days: number
+  start_date: string
+  end_date: string
+  daily_series: DailyClickPoint[]
+  top_referrers: BreakdownItem[]
+  browsers: BreakdownItem[]
+  operating_systems: BreakdownItem[]
+  devices: BreakdownItem[]
+  countries: BreakdownItem[]
+  sources: BreakdownItem[]
+  top_links: CampaignTopLinkItem[]
 }
