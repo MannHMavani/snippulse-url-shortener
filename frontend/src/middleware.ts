@@ -13,6 +13,7 @@ const PRIMARY_HOSTS = new Set([
   '127.0.0.1',
   '::1',
   'testserver',
+  'snippulse.vercel.app',
   'snippulse-url-shortener.vercel.app',
   ...(process.env.VERCEL_URL ? [process.env.VERCEL_URL.trim().toLowerCase()] : []),
   ...(process.env.VERCEL_PROJECT_PRODUCTION_URL
