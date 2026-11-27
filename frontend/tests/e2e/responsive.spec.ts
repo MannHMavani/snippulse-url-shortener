@@ -118,6 +118,18 @@ test.describe('Responsive UI Layout & Viewport Audit', () => {
       }
     }
 
+    // Desktop/laptop 1024px table container should not clip or horizontally scroll the Actions column
+    await page.setViewportSize({ width: 1024, height: 768 })
+    await page.goto('/dashboard')
+    await page.waitForLoadState('networkidle')
+    const tableWrap = page.locator('.MuiTableContainer-root').first()
+    await expect(tableWrap).toBeVisible()
+    const tableOverflow = await tableWrap.evaluate(el => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth
+    }))
+    expect(tableOverflow.scrollWidth).toBeLessThanOrEqual(tableOverflow.clientWidth)
+
     // Mobile-specific modal, popover, and WorldClickMap checks at 375x812
     await page.setViewportSize({ width: 375, height: 812 })
 

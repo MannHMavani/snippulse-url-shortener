@@ -324,13 +324,15 @@ export default function LinkManagementView() {
             <Box className='flex flex-1 flex-col gap-2 sm:flex-row sm:items-center'>
               <TextField
                 inputRef={searchInputRef}
+                fullWidth
                 placeholder='Search links by code, title, or destination...'
                 value={searchRaw}
                 onChange={e => {
                   setSearchRaw(e.target.value)
                   setPage(1)
                 }}
-                sx={{ minWidth: { sm: 320 } }}
+                className='sm:max-w-md sm:flex-1'
+                sx={{ minWidth: { sm: 220 } }}
                 InputProps={{
                   startAdornment: (
                     <InputAdornment position='start'>
@@ -466,7 +468,18 @@ export default function LinkManagementView() {
 
           {/* Desktop Table View */}
           <TableContainer sx={{ display: { xs: 'none', md: 'block' } }}>
-            <Table size='medium'>
+            <Table
+              size='small'
+              sx={{
+                '& .MuiTableCell-root': {
+                  px: { md: 1.25, lg: 1.75 },
+                  py: 1.25
+                },
+                '& .MuiTableCell-paddingCheckbox': {
+                  px: 0.75
+                }
+              }}
+            >
               <TableHead>
                 <TableRow>
                   <TableCell padding='checkbox'>
@@ -482,8 +495,12 @@ export default function LinkManagementView() {
                   <TableCell>Original URL</TableCell>
                   <TableCell align='center'>Status</TableCell>
                   <TableCell align='right'>Clicks</TableCell>
-                  <TableCell>Created</TableCell>
-                  <TableCell align='right'>Actions</TableCell>
+                  <TableCell sx={{ display: { md: 'none', lg: 'table-cell' }, whiteSpace: 'nowrap' }}>
+                    Created
+                  </TableCell>
+                  <TableCell align='right' sx={{ whiteSpace: 'nowrap' }}>
+                    Actions
+                  </TableCell>
                 </TableRow>
               </TableHead>
               <TableBody>
@@ -537,8 +554,8 @@ export default function LinkManagementView() {
                           />
                         </TableCell>
                         <TableCell>
-                          <Box className='flex flex-col'>
-                            <Box className='flex items-center gap-1.5'>
+                          <Box className='flex min-w-0 flex-col'>
+                            <Box className='flex flex-wrap items-center gap-1.5'>
                               {isSafeHttpUrl(link.short_url) ? (
                                 <a
                                   href={link.short_url}
@@ -637,26 +654,34 @@ export default function LinkManagementView() {
                         </TableCell>
 
                         <TableCell>
-                          <Typography variant='body2' noWrap className='max-w-xs font-mono text-xs'>
-                            {truncateDisplayUrl(link.original_url, 44)}
-                          </Typography>
+                          <Tooltip title={link.original_url} arrow>
+                            <Typography
+                              variant='body2'
+                              noWrap
+                              className='max-w-[145px] font-mono text-xs lg:max-w-[220px] xl:max-w-xs'
+                            >
+                              {truncateDisplayUrl(link.original_url, 44)}
+                            </Typography>
+                          </Tooltip>
                         </TableCell>
 
-                        <TableCell align='center'>
+                        <TableCell align='center' sx={{ whiteSpace: 'nowrap' }}>
                           <Chip label={status.label} color={status.color} size='small' />
                         </TableCell>
 
-                        <TableCell align='right'>{renderClickStats(link, true)}</TableCell>
+                        <TableCell align='right' sx={{ whiteSpace: 'nowrap' }}>
+                          {renderClickStats(link, true)}
+                        </TableCell>
 
-                        <TableCell>
+                        <TableCell sx={{ display: { md: 'none', lg: 'table-cell' }, whiteSpace: 'nowrap' }}>
                           <Tooltip title={formatDateTime(link.created_at)} arrow>
-                            <Typography variant='caption' color='text.secondary' className='tabular-nums'>
+                            <Typography variant='caption' color='text.secondary' className='whitespace-nowrap tabular-nums'>
                               {formatRelativeTime(link.created_at)}
                             </Typography>
                           </Tooltip>
                         </TableCell>
 
-                        <TableCell align='right'>
+                        <TableCell align='right' sx={{ whiteSpace: 'nowrap' }}>
                           <Box className='flex items-center justify-end gap-0.5'>
                             <Tooltip title={isCopied ? 'Copied' : 'Copy short link'}>
                               <IconButton
