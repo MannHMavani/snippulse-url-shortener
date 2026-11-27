@@ -1,5 +1,6 @@
 """FastAPI authentication, CSRF, and scoped API key dependencies."""
 
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from typing import Any
@@ -30,6 +31,8 @@ from core.redis import cache_get_json, cache_set_json, get_redis
 from core.response import APIForbidden, APIUnauthorized
 
 _USER_AUTH_CACHE_TTL_SECONDS = 60
+_LOCAL_USER_CACHE_TTL_SECONDS = 15.0
+_local_user_cache: dict[int, tuple[float, dict[str, Any]]] = {}
 
 
 def user_auth_cache_key(user_id: int) -> str:
@@ -84,7 +87,16 @@ async def _load_user_from_token(
     use_cache = redis_client is not None and settings.ENVIRONMENT != "test"
     cache_key = user_auth_cache_key(user_id)
     if use_cache:
-        cached = await cache_get_json(redis_client, cache_key)
+        now_mono = time.monotonic()
+        local_entry = _local_user_cache.get(user_id)
+        if local_entry is not None and local_entry[0] > now_mono:
+            cached = local_entry[1]
+        else:
+            cached = await cache_get_json(redis_client, cache_key)
+            if cached is not None:
+                if len(_local_user_cache) >= 256:
+                    _local_user_cache.clear()
+                _local_user_cache[user_id] = (now_mono + _LOCAL_USER_CACHE_TTL_SECONDS, cached)
         if cached is not None:
             try:
                 user = _hydrate_cached_user(cached)
@@ -97,6 +109,7 @@ async def _load_user_from_token(
                         error_code="ACCOUNT_INACTIVE",
                     )
                 if user.token_version != token_ver:
+                    _local_user_cache.pop(user_id, None)
                     raise APIUnauthorized(MESSAGE_ERROR_INVALID_TOKEN, error_code="TOKEN_REVOKED")
                 return user
 
@@ -106,10 +119,17 @@ async def _load_user_from_token(
     if user is None:
         raise APIUnauthorized(MESSAGE_ERROR_INVALID_TOKEN, error_code="USER_NOT_FOUND")
     if use_cache:
+        serialized = _serialize_cached_user(user)
+        if len(_local_user_cache) >= 256:
+            _local_user_cache.clear()
+        _local_user_cache[user_id] = (
+            time.monotonic() + _LOCAL_USER_CACHE_TTL_SECONDS,
+            serialized,
+        )
         await cache_set_json(
             redis_client,
             cache_key,
-            _serialize_cached_user(user),
+            serialized,
             _USER_AUTH_CACHE_TTL_SECONDS,
         )
     if not user.is_active:

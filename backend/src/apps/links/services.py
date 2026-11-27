@@ -898,7 +898,12 @@ async def get_user_link(db: AsyncSession, link_id: int, user_id: int) -> APIResp
     if row is None:
         raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
     link, domain_name = row
-    rules_map, variants_map, tags_map = await _hydrate_links_metadata(db, [link.id])
+    rules_map, variants_map, tags_map = await _hydrate_links_metadata(
+        db,
+        [link.id],
+        smart_ids=[link.id] if link.routing_mode == "smart" else [],
+        ab_ids=[link.id] if link.routing_mode == "ab_test" else [],
+    )
     return APIResponse(
         message=MESSAGE_SUCCESS_LINK_FETCHED,
         data=serialize_short_url(

@@ -78,7 +78,7 @@ def init_db_pool(database_url: str | None = None) -> async_sessionmaker[AsyncSes
     target_url, connect_args = normalize_asyncpg_url(raw_url)
     engine_kwargs: dict[str, object] = {
         "echo": False,
-        "pool_pre_ping": True,
+        "pool_pre_ping": False,
     }
     if not target_url.startswith("sqlite"):
         engine_kwargs.update(
