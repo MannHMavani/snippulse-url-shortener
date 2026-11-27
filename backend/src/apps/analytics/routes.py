@@ -62,6 +62,7 @@ async def analytics_campaigns(
     end_date: date | None = Query(default=None),
     current_user: User = Depends(require_user_or_api_key("analytics:read")),
     db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
 ) -> APIResponse:
     """List campaign tags with aggregated link and click KPIs."""
     return await list_campaigns_summary(
@@ -70,6 +71,7 @@ async def analytics_campaigns(
         days=days,
         start_date=start_date,
         end_date=end_date,
+        redis_client=redis_client,
     )
 
 
@@ -81,6 +83,7 @@ async def analytics_campaign_detail(
     end_date: date | None = Query(default=None),
     current_user: User = Depends(require_user_or_api_key("analytics:read")),
     db: AsyncSession = Depends(get_async_db),
+    redis_client=Depends(get_redis),
 ) -> APIResponse:
     """Get combined multi-link analytics for a specific campaign tag."""
     return await get_campaign_analytics(
@@ -90,6 +93,7 @@ async def analytics_campaign_detail(
         days=days,
         start_date=start_date,
         end_date=end_date,
+        redis_client=redis_client,
     )
 
 

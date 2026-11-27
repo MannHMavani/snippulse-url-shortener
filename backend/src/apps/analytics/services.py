@@ -858,14 +858,29 @@ async def list_campaigns_summary(
     days: int = 30,
     start_date: date | None = None,
     end_date: date | None = None,
+    redis_client: Any = None,
 ) -> APIResponse:
     """List all campaign tags for user_id with aggregated link and click KPIs."""
-    _start_day, _end_day, start_dt, end_dt, _span, _is_custom = resolve_date_window(
+    start_day, end_day, start_dt, end_dt, _span, _is_custom = resolve_date_window(
         days, start_date, end_date
     )
+    use_cache = redis_client is not None and settings.ENVIRONMENT != "test"
+    cache_key: str | None = None
+    if use_cache:
+        ver = await get_cache_version(redis_client, analytics_user_version_key(user_id))
+        cache_key = (
+            f"analytics:campaigns:{user_id}:v{ver}:"
+            f"{start_day.isoformat()}:{end_day.isoformat()}"
+        )
+        cached_payload = await cache_get_json(redis_client, cache_key)
+        if cached_payload is not None:
+            return APIResponse(message=MESSAGE_SUCCESS_CAMPAIGNS_FETCHED, data=cached_payload)
+
     tags_stmt = select(Tag).where(Tag.user_id == user_id).order_by(Tag.name.asc())
     tags = list((await db.execute(tags_stmt)).scalars().all())
     if not tags:
+        if use_cache and cache_key is not None:
+            await cache_set_json(redis_client, cache_key, [], _ANALYTICS_CACHE_TTL_SECONDS)
         return APIResponse(message=MESSAGE_SUCCESS_CAMPAIGNS_FETCHED, data=[])
 
     # Link count & total clicks per tag
@@ -925,6 +940,8 @@ async def list_campaigns_summary(
         ).model_dump(mode=STRING_JSON)
         for t in tags
     ]
+    if use_cache and cache_key is not None:
+        await cache_set_json(redis_client, cache_key, items, _ANALYTICS_CACHE_TTL_SECONDS)
     return APIResponse(message=MESSAGE_SUCCESS_CAMPAIGNS_FETCHED, data=items)
 
 
@@ -964,17 +981,29 @@ async def get_campaign_analytics(
     days: int = 30,
     start_date: date | None = None,
     end_date: date | None = None,
+    redis_client: Any = None,
 ) -> APIResponse:
     """Return combined multi-link analytics for a specific owned campaign tag."""
     norm_name = tag_name.strip().lower()
+    start_day, end_day, start_dt, end_dt, span_days, _is_custom = resolve_date_window(
+        days, start_date, end_date
+    )
+    use_cache = redis_client is not None and settings.ENVIRONMENT != "test"
+    cache_key: str | None = None
+    if use_cache:
+        ver = await get_cache_version(redis_client, analytics_user_version_key(user_id))
+        cache_key = (
+            f"analytics:campaign:{user_id}:{norm_name}:v{ver}:"
+            f"{start_day.isoformat()}:{end_day.isoformat()}"
+        )
+        cached_payload = await cache_get_json(redis_client, cache_key)
+        if cached_payload is not None:
+            return APIResponse(message=MESSAGE_SUCCESS_CAMPAIGNS_FETCHED, data=cached_payload)
+
     tag_stmt = select(Tag).where(Tag.user_id == user_id, Tag.name == norm_name)
     tag = (await db.execute(tag_stmt)).scalar_one_or_none()
     if tag is None:
         raise APINotFound(MESSAGE_ERROR_TAG_NOT_FOUND, error_code="TAG_NOT_FOUND")
-
-    start_day, end_day, start_dt, end_dt, span_days, _is_custom = resolve_date_window(
-        days, start_date, end_date
-    )
 
     links_stmt = (
         select(ShortUrl)
@@ -1107,7 +1136,10 @@ async def get_campaign_analytics(
         sources=sources,
         top_links=top_links,
     )
+    dumped = payload.model_dump(mode=STRING_JSON)
+    if use_cache and cache_key is not None:
+        await cache_set_json(redis_client, cache_key, dumped, _ANALYTICS_CACHE_TTL_SECONDS)
     return APIResponse(
         message=MESSAGE_SUCCESS_CAMPAIGNS_FETCHED,
-        data=payload.model_dump(mode=STRING_JSON),
+        data=dumped,
     )

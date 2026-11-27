@@ -292,10 +292,20 @@ export default function CreateEditLinkModal({
 
     try {
       if (editingLink) {
+        const origTags = (editingLink.tags || []).map(t => t.name)
+        const tagsChanged =
+          tags.length !== origTags.length || tags.some((t, i) => t !== origTags[i])
+        const origMode = editingLink.routing_mode || 'standard'
+        const routingChanged =
+          routingMode !== origMode ||
+          routingMode !== 'standard'
+
         await updateMutation.mutateAsync({
           linkId: editingLink.id,
           payload: {
-            original_url: finalDestination,
+            ...(finalDestination !== editingLink.original_url
+              ? { original_url: finalDestination }
+              : {}),
             title: title.trim() || undefined,
             is_active: isActive,
             activates_at: activatesAt ? new Date(activatesAt).toISOString() : undefined,
@@ -313,10 +323,14 @@ export default function CreateEditLinkModal({
             clear_og_description: Boolean(editingLink.og_description && !ogDescription.trim()),
             og_image_url: ogImageUrl.trim() || undefined,
             clear_og_image_url: Boolean(editingLink.og_image_url && !ogImageUrl.trim()),
-            routing_mode: routingMode,
-            routing_rules: routingMode === 'smart' ? routingRules : [],
-            ab_variants: routingMode === 'ab_test' ? abVariants : [],
-            tags
+            ...(routingChanged
+              ? {
+                  routing_mode: routingMode,
+                  routing_rules: routingMode === 'smart' ? routingRules : [],
+                  ab_variants: routingMode === 'ab_test' ? abVariants : []
+                }
+              : {}),
+            ...(tagsChanged ? { tags } : {})
           }
         })
         showToast('Short link updated.', 'success')

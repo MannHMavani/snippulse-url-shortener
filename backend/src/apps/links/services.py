@@ -1,5 +1,6 @@
 """Link CRUD, claiming, CSV export, QR Studio, abuse reports, and redirect services."""
 
+import asyncio
 import csv
 import io
 import re
@@ -257,9 +258,13 @@ async def _sync_link_routing_and_variants(
     routing_mode: RoutingMode,
     rules_data: list[dict[str, Any]],
     variants_data: list[dict[str, Any]],
+    *,
+    prev_mode: str | None = None,
 ) -> None:
-    await db.execute(delete(LinkRoutingRule).where(LinkRoutingRule.short_url_id == link_id))
-    await db.execute(delete(LinkAbVariant).where(LinkAbVariant.short_url_id == link_id))
+    if prev_mode is None or prev_mode == "smart" or routing_mode == "smart":
+        await db.execute(delete(LinkRoutingRule).where(LinkRoutingRule.short_url_id == link_id))
+    if prev_mode is None or prev_mode == "ab_test" or routing_mode == "ab_test":
+        await db.execute(delete(LinkAbVariant).where(LinkAbVariant.short_url_id == link_id))
 
     if routing_mode == "smart":
         for rule in rules_data:
@@ -311,67 +316,78 @@ async def _sync_link_tags(
 async def _hydrate_links_metadata(
     db: AsyncSession,
     link_ids: list[int],
+    *,
+    smart_ids: list[int] | None = None,
+    ab_ids: list[int] | None = None,
+    include_tags: bool = True,
 ) -> tuple[
     dict[int, list[RoutingRuleResponse]],
     dict[int, list[AbVariantResponse]],
     dict[int, list[TagItem]],
 ]:
-    """Batch-fetch routing rules, A/B variants, and tags in 3 IN queries (zero N+1)."""
+    """Batch-fetch routing rules, A/B variants, and tags skipping unused tables."""
     rules_map: dict[int, list[RoutingRuleResponse]] = {lid: [] for lid in link_ids}
     variants_map: dict[int, list[AbVariantResponse]] = {lid: [] for lid in link_ids}
     tags_map: dict[int, list[TagItem]] = {lid: [] for lid in link_ids}
     if not link_ids:
         return rules_map, variants_map, tags_map
 
-    rule_rows = (
-        (
-            await db.execute(
-                select(LinkRoutingRule)
-                .where(LinkRoutingRule.short_url_id.in_(link_ids))
-                .order_by(LinkRoutingRule.priority.asc(), LinkRoutingRule.id.asc())
+    target_smart = link_ids if smart_ids is None else smart_ids
+    if target_smart:
+        rule_rows = (
+            (
+                await db.execute(
+                    select(LinkRoutingRule)
+                    .where(LinkRoutingRule.short_url_id.in_(target_smart))
+                    .order_by(LinkRoutingRule.priority.asc(), LinkRoutingRule.id.asc())
+                )
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
-    for r in rule_rows:
-        rules_map[r.short_url_id].append(
-            RoutingRuleResponse(
-                priority=r.priority,
-                label=r.label,
-                countries=list(r.countries or []),
-                os_list=list(r.os_list or []),
-                device_types=list(r.device_types or []),
-                target_url=r.target_url,
+        for r in rule_rows:
+            rules_map[r.short_url_id].append(
+                RoutingRuleResponse(
+                    priority=r.priority,
+                    label=r.label,
+                    countries=list(r.countries or []),
+                    os_list=list(r.os_list or []),
+                    device_types=list(r.device_types or []),
+                    target_url=r.target_url,
+                )
             )
-        )
 
-    var_rows = (
-        (
-            await db.execute(
-                select(LinkAbVariant)
-                .where(LinkAbVariant.short_url_id.in_(link_ids))
-                .order_by(LinkAbVariant.id.asc())
+    target_ab = link_ids if ab_ids is None else ab_ids
+    if target_ab:
+        var_rows = (
+            (
+                await db.execute(
+                    select(LinkAbVariant)
+                    .where(LinkAbVariant.short_url_id.in_(target_ab))
+                    .order_by(LinkAbVariant.id.asc())
+                )
             )
+            .scalars()
+            .all()
         )
-        .scalars()
-        .all()
-    )
-    for v in var_rows:
-        variants_map[v.short_url_id].append(
-            AbVariantResponse(label=v.label, weight=v.weight, target_url=v.target_url)
-        )
+        for v in var_rows:
+            variants_map[v.short_url_id].append(
+                AbVariantResponse(label=v.label, weight=v.weight, target_url=v.target_url)
+            )
 
-    tag_rows = (
-        await db.execute(
-            select(ShortUrlTag.short_url_id, Tag)
-            .join(Tag, Tag.id == ShortUrlTag.tag_id)
-            .where(ShortUrlTag.short_url_id.in_(link_ids))
-            .order_by(Tag.name.asc())
-        )
-    ).all()
-    for link_id, tag_obj in tag_rows:
-        tags_map[link_id].append(TagItem(id=tag_obj.id, name=tag_obj.name, color=tag_obj.color))
+    if include_tags:
+        tag_rows = (
+            await db.execute(
+                select(ShortUrlTag.short_url_id, Tag)
+                .join(Tag, Tag.id == ShortUrlTag.tag_id)
+                .where(ShortUrlTag.short_url_id.in_(link_ids))
+                .order_by(Tag.name.asc())
+            )
+        ).all()
+        for link_id, tag_obj in tag_rows:
+            tags_map[link_id].append(
+                TagItem(id=tag_obj.id, name=tag_obj.name, color=tag_obj.color)
+            )
 
     return rules_map, variants_map, tags_map
 
@@ -531,18 +547,6 @@ async def create_short_link(
 
     if payload.custom_alias is not None:
         alias = normalize_and_validate_alias(payload.custom_alias)
-        domain_cond = (
-            ShortUrl.domain_id == payload.domain_id
-            if payload.domain_id is not None
-            else ShortUrl.domain_id.is_(None)
-        )
-        chk_alias = select(ShortUrl.id).where(
-            ShortUrl.short_code == alias,
-            domain_cond,
-            ShortUrl.deleted.is_(False),
-        )
-        if (await db.execute(chk_alias)).scalar_one_or_none() is not None:
-            raise APIConflict(MESSAGE_ERROR_ALIAS_TAKEN, error_code="ALIAS_ALREADY_EXISTS")
 
         link = ShortUrl(
             short_code=alias,
@@ -629,12 +633,19 @@ async def create_short_link(
                 error_code="SHORTCODE_EXHAUSTED",
             )
 
-    await cache_delete_key(
-        redis_client,
-        negative_cache_key(link.short_code, domain_id=link.domain_id),
-    )
     if current_user is not None:
-        await invalidate_user_analytics_cache(redis_client, current_user.id)
+        await asyncio.gather(
+            cache_delete_key(
+                redis_client,
+                negative_cache_key(link.short_code, domain_id=link.domain_id),
+            ),
+            invalidate_user_analytics_cache(redis_client, current_user.id),
+        )
+    else:
+        await cache_delete_key(
+            redis_client,
+            negative_cache_key(link.short_code, domain_id=link.domain_id),
+        )
     Log.info(
         "Short link created",
         extra={
@@ -738,11 +749,12 @@ async def list_user_links(
             ]
         )
 
-    count_stmt = select(func.count(ShortUrl.id)).where(*filters)
-    total_count = int((await db.execute(count_stmt)).scalar() or 0)
-
     stmt = (
-        select(ShortUrl, CustomDomain.domain)
+        select(
+            ShortUrl,
+            CustomDomain.domain,
+            func.count(ShortUrl.id).over().label("total_count"),
+        )
         .outerjoin(
             CustomDomain,
             (ShortUrl.domain_id == CustomDomain.id) & (CustomDomain.deleted.is_not(True)),
@@ -752,9 +764,22 @@ async def list_user_links(
         .limit(limit)
         .offset(offset)
     )
-    rows = (await db.execute(stmt)).all()
+    raw_rows = (await db.execute(stmt)).all()
+    if raw_rows:
+        total_count = int(raw_rows[0][2] or 0)
+    elif offset > 0:
+        count_stmt = select(func.count(ShortUrl.id)).where(*filters)
+        total_count = int((await db.execute(count_stmt)).scalar() or 0)
+    else:
+        total_count = 0
+
+    rows = [(row[0], row[1]) for row in raw_rows]
     link_ids = [link.id for link, _ in rows]
-    rules_map, variants_map, tags_map = await _hydrate_links_metadata(db, link_ids)
+    smart_ids = [link.id for link, _ in rows if link.routing_mode == "smart"]
+    ab_ids = [link.id for link, _ in rows if link.routing_mode == "ab_test"]
+    rules_map, variants_map, tags_map = await _hydrate_links_metadata(
+        db, link_ids, smart_ids=smart_ids, ab_ids=ab_ids
+    )
     links = [
         serialize_short_url(
             link,
@@ -792,7 +817,11 @@ async def export_user_links_csv(db: AsyncSession, user_id: int) -> Response:
     )
     rows = (await db.execute(stmt)).all()
     link_ids = [link.id for link, _ in rows]
-    rules_map, variants_map, tags_map = await _hydrate_links_metadata(db, link_ids)
+    smart_ids = [link.id for link, _ in rows if link.routing_mode == "smart"]
+    ab_ids = [link.id for link, _ in rows if link.routing_mode == "ab_test"]
+    rules_map, variants_map, tags_map = await _hydrate_links_metadata(
+        db, link_ids, smart_ids=smart_ids, ab_ids=ab_ids
+    )
     links = [
         serialize_short_url(
             link,
@@ -892,7 +921,7 @@ async def update_user_link(
     """Update an owned link, re-validating destination URLs and invalidating cache."""
     link = await _get_owned_link_or_404(db, link_id, user_id)
 
-    if payload.original_url is not None:
+    if payload.original_url is not None and payload.original_url.strip() != link.original_url:
         link.original_url = await validate_and_normalize_url(
             payload.original_url,
             db=db,
@@ -964,7 +993,10 @@ async def update_user_link(
 
     if payload.clear_og_image_url:
         link.og_image_url = None
-    elif payload.og_image_url is not None:
+    elif (
+        payload.og_image_url is not None
+        and payload.og_image_url.strip() != (link.og_image_url or "")
+    ):
         try:
             link.og_image_url = await validate_and_normalize_url(
                 payload.og_image_url,
@@ -978,16 +1010,24 @@ async def update_user_link(
             ) from exc
 
     # Tier 2: Routing Mode / Rules / A/B Variants & Tags update
+    prev_mode = link.routing_mode or "standard"
     routing_updated = (
         payload.routing_mode is not None
         or payload.routing_rules is not None
         or payload.ab_variants is not None
     )
+    updated_rules_resp: list[RoutingRuleResponse] | None = None
+    updated_vars_resp: list[AbVariantResponse] | None = None
     if routing_updated:
-        next_mode = payload.routing_mode or link.routing_mode
+        next_mode = payload.routing_mode or prev_mode
         if next_mode == "standard":
             link.routing_mode = "standard"
-            await _sync_link_routing_and_variants(db, link.id, "standard", [], [])
+            if prev_mode != "standard":
+                await _sync_link_routing_and_variants(
+                    db, link.id, "standard", [], [], prev_mode=prev_mode
+                )
+            updated_rules_resp = []
+            updated_vars_resp = []
         else:
             rules_in = payload.routing_rules or []
             variants_in = payload.ab_variants or []
@@ -1034,25 +1074,54 @@ async def update_user_link(
             )
             link.routing_mode = next_mode
             await _sync_link_routing_and_variants(
-                db, link.id, next_mode, rules_data, variants_data
+                db, link.id, next_mode, rules_data, variants_data, prev_mode=prev_mode
             )
+            updated_rules_resp = [RoutingRuleResponse(**r) for r in rules_data]
+            updated_vars_resp = [AbVariantResponse(**v) for v in variants_data]
 
+    synced_tags: list[TagItem] | None = None
     if payload.tags is not None:
         tag_names = _normalize_tag_names(payload.tags)
-        await _sync_link_tags(db, link.id, user_id, tag_names)
+        synced_tags = await _sync_link_tags(db, link.id, user_id, tag_names)
 
+    link.updated_at = utc_now()
     db.add(link)
     await db.commit()
-    await db.refresh(link)
 
-    await cache_delete_key(redis_client, link_cache_key(link.short_code, domain_id=link.domain_id))
-    await invalidate_user_analytics_cache(redis_client, user_id)
+    await asyncio.gather(
+        cache_delete_key(redis_client, link_cache_key(link.short_code, domain_id=link.domain_id)),
+        invalidate_user_analytics_cache(redis_client, user_id),
+    )
+
     domain_name: str | None = None
     if link.domain_id:
         dom_stmt = select(CustomDomain.domain).where(CustomDomain.id == link.domain_id)
         domain_name = (await db.execute(dom_stmt)).scalar_one_or_none()
 
-    rules_map, variants_map, tags_map = await _hydrate_links_metadata(db, [link.id])
+    need_rules = updated_rules_resp is None and (link.routing_mode == "smart")
+    need_vars = updated_vars_resp is None and (link.routing_mode == "ab_test")
+    need_tags = synced_tags is None
+
+    if need_rules or need_vars or need_tags:
+        rules_map, variants_map, tags_map = await _hydrate_links_metadata(
+            db,
+            [link.id],
+            smart_ids=[link.id] if need_rules else [],
+            ab_ids=[link.id] if need_vars else [],
+            include_tags=need_tags,
+        )
+        final_rules = (
+            updated_rules_resp if updated_rules_resp is not None else rules_map.get(link.id, [])
+        )
+        final_vars = (
+            updated_vars_resp if updated_vars_resp is not None else variants_map.get(link.id, [])
+        )
+        final_tags = synced_tags if synced_tags is not None else tags_map.get(link.id, [])
+    else:
+        final_rules = updated_rules_resp or []
+        final_vars = updated_vars_resp or []
+        final_tags = synced_tags or []
+
     Log.info("Short link updated", extra={"link_id": link.id, "short_code": link.short_code})
 
     return APIResponse(
@@ -1060,9 +1129,9 @@ async def update_user_link(
         data=serialize_short_url(
             link,
             domain_name=domain_name,
-            routing_rules=rules_map.get(link.id),
-            ab_variants=variants_map.get(link.id),
-            tags=tags_map.get(link.id),
+            routing_rules=final_rules,
+            ab_variants=final_vars,
+            tags=final_tags,
         ).model_dump(mode=STRING_JSON),
     )
 
@@ -1074,15 +1143,27 @@ async def delete_user_link(
     user_id: int,
 ) -> APIResponse:
     """Soft-delete an owned short link and evict it from Redis cache."""
-    link = await _get_owned_link_or_404(db, link_id, user_id)
-    link.deleted = True
-    link.is_active = False
-    db.add(link)
+    stmt = (
+        update(ShortUrl)
+        .where(
+            ShortUrl.id == link_id,
+            ShortUrl.user_id == user_id,
+            ShortUrl.deleted.is_(False),
+        )
+        .values(deleted=True, is_active=False, updated_at=utc_now())
+        .returning(ShortUrl.short_code, ShortUrl.domain_id)
+    )
+    row = (await db.execute(stmt)).first()
+    if row is None:
+        raise APINotFound(MESSAGE_ERROR_LINK_NOT_FOUND, error_code="LINK_NOT_FOUND")
     await db.commit()
 
-    await cache_delete_key(redis_client, link_cache_key(link.short_code, domain_id=link.domain_id))
-    await invalidate_user_analytics_cache(redis_client, user_id)
-    Log.info("Short link deleted", extra={"link_id": link.id, "short_code": link.short_code})
+    short_code, domain_id = row[0], row[1]
+    await asyncio.gather(
+        cache_delete_key(redis_client, link_cache_key(short_code, domain_id=domain_id)),
+        invalidate_user_analytics_cache(redis_client, user_id),
+    )
+    Log.info("Short link deleted", extra={"link_id": link_id, "short_code": short_code})
 
     return APIResponse(message=MESSAGE_SUCCESS_LINK_DELETED, data=None)
 
