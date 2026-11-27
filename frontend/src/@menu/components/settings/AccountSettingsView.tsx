@@ -18,10 +18,13 @@ import IconButton from '@mui/material/IconButton'
 import Table from '@mui/material/Table'
 import TableBody from '@mui/material/TableBody'
 import TableCell from '@mui/material/TableCell'
+import TableContainer from '@mui/material/TableContainer'
 import TableHead from '@mui/material/TableHead'
 import TableRow from '@mui/material/TableRow'
 import TextField from '@mui/material/TextField'
 import Typography from '@mui/material/Typography'
+import { useTheme } from '@mui/material/styles'
+import useMediaQuery from '@mui/material/useMediaQuery'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { extractApiErrorMessage } from '@/api/api'
@@ -43,6 +46,8 @@ const AVAILABLE_SCOPES: Array<{ value: ApiKeyScope; label: string }> = [
 ]
 
 export default function AccountSettingsView() {
+  const theme = useTheme()
+  const isCompact = useMediaQuery(theme.breakpoints.down('md'))
   const queryClient = useQueryClient()
   const { user, refreshProfile } = useAuth()
   const { showToast } = useToast()
@@ -286,7 +291,7 @@ export default function AccountSettingsView() {
                   type='submit'
                   variant='contained'
                   disabled={createKeyMutation.isPending}
-                  sx={{ alignSelf: 'flex-start' }}
+                  className='w-full sm:w-auto sm:self-start'
                 >
                   {createKeyMutation.isPending ? 'Generating...' : 'Generate API Key'}
                 </Button>
@@ -318,61 +323,119 @@ export default function AccountSettingsView() {
           <Typography variant='subtitle1' fontWeight={700} className='mb-3'>
             Active & Revoked API Keys
           </Typography>
-          <Table size='small'>
-            <TableHead>
-              <TableRow>
-                <TableCell>Name</TableCell>
-                <TableCell>Prefix</TableCell>
-                <TableCell>Scopes</TableCell>
-                <TableCell>Last Used</TableCell>
-                <TableCell>Status</TableCell>
-                <TableCell align='right'>Revoke</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {(keysQuery.data ?? []).length === 0 ? (
-                <TableRow>
-                  <TableCell colSpan={6} align='center'>
-                    <Typography variant='body2' color='text.secondary'>
-                      No API keys generated yet.
-                    </Typography>
-                  </TableCell>
-                </TableRow>
-              ) : (
-                keysQuery.data?.map(key => (
-                  <TableRow key={key.id}>
-                    <TableCell>{key.name}</TableCell>
-                    <TableCell className='font-mono text-xs'>{key.key_prefix}…</TableCell>
-                    <TableCell>
-                      <Box className='flex flex-wrap gap-1'>
-                        {key.scopes.map(s => (
-                          <Chip key={s} label={s} size='small' variant='outlined' />
-                        ))}
-                      </Box>
-                    </TableCell>
-                    <TableCell>{formatDateTime(key.last_used_at)}</TableCell>
-                    <TableCell>
-                      <Chip
-                        label={key.revoked ? 'Revoked' : 'Active'}
-                        color={key.revoked ? 'default' : 'success'}
-                        size='small'
-                      />
-                    </TableCell>
-                    <TableCell align='right'>
-                      <IconButton
-                        size='small'
-                        color='error'
-                        disabled={key.revoked || revokeKeyMutation.isPending}
-                        onClick={() => void revokeKeyMutation.mutateAsync(key.id)}
-                      >
-                        <Icon icon='tabler:trash' width={18} />
-                      </IconButton>
-                    </TableCell>
+          {!isCompact ? (
+            <TableContainer>
+              <Table size='small'>
+                <TableHead>
+                  <TableRow>
+                    <TableCell>Name</TableCell>
+                    <TableCell>Prefix</TableCell>
+                    <TableCell>Scopes</TableCell>
+                    <TableCell>Last Used</TableCell>
+                    <TableCell>Status</TableCell>
+                    <TableCell align='right'>Revoke</TableCell>
                   </TableRow>
-                ))
-              )}
-            </TableBody>
-          </Table>
+                </TableHead>
+                <TableBody>
+                  {(keysQuery.data ?? []).length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={6} align='center'>
+                        <Typography variant='body2' color='text.secondary'>
+                          No API keys generated yet.
+                        </Typography>
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    keysQuery.data?.map(key => (
+                      <TableRow key={key.id}>
+                        <TableCell>{key.name}</TableCell>
+                        <TableCell className='font-mono text-xs'>{key.key_prefix}…</TableCell>
+                        <TableCell>
+                          <Box className='flex flex-wrap gap-1'>
+                            {key.scopes.map(s => (
+                              <Chip key={s} label={s} size='small' variant='outlined' />
+                            ))}
+                          </Box>
+                        </TableCell>
+                        <TableCell>{formatDateTime(key.last_used_at)}</TableCell>
+                        <TableCell>
+                          <Chip
+                            label={key.revoked ? 'Revoked' : 'Active'}
+                            color={key.revoked ? 'default' : 'success'}
+                            size='small'
+                          />
+                        </TableCell>
+                        <TableCell align='right'>
+                          <IconButton
+                            size='small'
+                            color='error'
+                            disabled={key.revoked || revokeKeyMutation.isPending}
+                            onClick={() => void revokeKeyMutation.mutateAsync(key.id)}
+                          >
+                            <Icon icon='tabler:trash' width={18} />
+                          </IconButton>
+                        </TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </TableContainer>
+          ) : (
+            <Box className='flex flex-col gap-3'>
+            {(keysQuery.data ?? []).length === 0 ? (
+              <Typography variant='body2' color='text.secondary' className='py-4 text-center'>
+                No API keys generated yet.
+              </Typography>
+            ) : (
+              keysQuery.data?.map(key => (
+                <Box
+                  key={key.id}
+                  data-testid={`api-key-card-${key.id}`}
+                  className='rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5'
+                >
+                  <Box className='flex items-start justify-between gap-2'>
+                    <Box className='min-w-0'>
+                      <Typography variant='body2' fontWeight={700} noWrap>
+                        {key.name}
+                      </Typography>
+                      <Typography variant='caption' color='text.secondary' className='font-mono'>
+                        {key.key_prefix}…
+                      </Typography>
+                    </Box>
+                    <Chip
+                      label={key.revoked ? 'Revoked' : 'Active'}
+                      color={key.revoked ? 'default' : 'success'}
+                      size='small'
+                    />
+                  </Box>
+
+                  <Box className='mt-2 flex flex-wrap gap-1'>
+                    {key.scopes.map(s => (
+                      <Chip key={s} label={s} size='small' variant='outlined' />
+                    ))}
+                  </Box>
+
+                  <Box className='mt-3 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2'>
+                    <Typography variant='caption' color='text.secondary'>
+                      Last used: {formatDateTime(key.last_used_at)}
+                    </Typography>
+                    <Button
+                      size='small'
+                      color='error'
+                      variant='text'
+                      disabled={key.revoked || revokeKeyMutation.isPending}
+                      onClick={() => void revokeKeyMutation.mutateAsync(key.id)}
+                      startIcon={<Icon icon='tabler:trash' width={16} />}
+                    >
+                      Revoke
+                    </Button>
+                  </Box>
+                </Box>
+              ))
+            )}
+            </Box>
+          )}
         </CardContent>
       </Card>
     </Box>

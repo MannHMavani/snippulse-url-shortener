@@ -122,7 +122,8 @@ export default function LinkUnavailableView() {
         alignItems: 'center',
         justifyContent: 'center',
         px: 2,
-        py: 4,
+        pt: { xs: 9, sm: 4 },
+        pb: 4,
         bgcolor: 'background.default',
         color: 'text.primary'
       }}
@@ -149,7 +150,7 @@ export default function LinkUnavailableView() {
 
           {countdown && (
             <Box className='w-full' data-testid='scheduled-countdown'>
-              <Box className='grid grid-cols-4 gap-2'>
+              <Box className='grid grid-cols-2 gap-2 sm:grid-cols-4'>
                 {countdownUnits.map(unit => (
                   <Box
                     key={unit.label}

@@ -16,9 +16,12 @@ import DialogTitle from '@mui/material/DialogTitle'
 import Table from '@mui/material/Table'
 import TableBody from '@mui/material/TableBody'
 import TableCell from '@mui/material/TableCell'
+import TableContainer from '@mui/material/TableContainer'
 import TableHead from '@mui/material/TableHead'
 import TableRow from '@mui/material/TableRow'
 import Typography from '@mui/material/Typography'
+import { useTheme } from '@mui/material/styles'
+import useMediaQuery from '@mui/material/useMediaQuery'
 import { useQueryClient } from '@tanstack/react-query'
 
 import { extractApiErrorMessage } from '@/api/api'
@@ -122,9 +125,12 @@ export default function BulkImportCsvModal({ open, onClose }: BulkImportCsvModal
     }
   }
 
+  const theme = useTheme()
+  const isMobile = useMediaQuery(theme.breakpoints.down('sm'))
+
   return (
-    <Dialog open={open} onClose={handleClose} maxWidth='sm' fullWidth>
-      <DialogTitle className='flex items-center justify-between'>
+    <Dialog open={open} onClose={handleClose} maxWidth='sm' fullWidth fullScreen={isMobile}>
+      <DialogTitle className='flex flex-wrap items-center justify-between gap-2' sx={{ borderBottom: '1px solid', borderColor: 'divider' }}>
         <span>Bulk Import Links (CSV)</span>
         <Button
           size='small'
@@ -199,7 +205,7 @@ export default function BulkImportCsvModal({ open, onClose }: BulkImportCsvModal
             </Box>
 
             {result.errors.length > 0 && (
-              <Box className='max-h-48 overflow-y-auto rounded-lg border border-[var(--border-hairline)]'>
+              <TableContainer className='max-h-48 rounded-lg border border-[var(--border-hairline)]'>
                 <Table size='small'>
                   <TableHead>
                     <TableRow>
@@ -220,7 +226,7 @@ export default function BulkImportCsvModal({ open, onClose }: BulkImportCsvModal
                     ))}
                   </TableBody>
                 </Table>
-              </Box>
+              </TableContainer>
             )}
           </Box>
         )}

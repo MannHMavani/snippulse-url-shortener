@@ -24,6 +24,8 @@ import TableHead from '@mui/material/TableHead'
 import TableRow from '@mui/material/TableRow'
 import Tooltip from '@mui/material/Tooltip'
 import Typography from '@mui/material/Typography'
+import { useTheme } from '@mui/material/styles'
+import useMediaQuery from '@mui/material/useMediaQuery'
 
 import { extractApiErrorMessage } from '@/api/api'
 import { formatDateTime } from '@/utils/formatters'
@@ -38,6 +40,8 @@ import {
 import type { CustomDomainItem } from '@menu/components/domains/types/domainTypes'
 
 export default function CustomDomainsView() {
+  const theme = useTheme()
+  const isCompact = useMediaQuery(theme.breakpoints.down('md'))
   const { showToast } = useToast()
   const { data: domains, isLoading, isError, error } = useCustomDomainsList()
   const { updateMutation, deleteMutation } = useCustomDomainMutations()
@@ -103,173 +107,252 @@ export default function CustomDomainsView() {
       {/* Main Card */}
       <Card className='rounded-2xl border border-[var(--border-subtle)] shadow-sm'>
         <CardContent className='p-0'>
-          <TableContainer>
-            <Table size='medium'>
-              <TableHead>
-                <TableRow>
-                  <TableCell>Domain</TableCell>
-                  <TableCell align='center'>Status</TableCell>
-                  <TableCell align='center'>Routing</TableCell>
-                  <TableCell align='center'>Attached Links</TableCell>
-                  <TableCell>Fallbacks</TableCell>
-                  <TableCell>Added</TableCell>
-                  <TableCell align='right'>Actions</TableCell>
-                </TableRow>
-              </TableHead>
-              <TableBody>
-                {isLoading ? (
-                  Array.from({ length: 3 }).map((_, i) => (
-                    <TableRow key={i}>
-                      <TableCell colSpan={7}>
-                        <Skeleton height={36} />
-                      </TableCell>
+          {isLoading ? (
+            <Box className='flex flex-col gap-3 p-4'>
+              {Array.from({ length: 3 }).map((_, i) => (
+                <Skeleton key={i} height={44} />
+              ))}
+            </Box>
+          ) : isError ? (
+            <Typography variant='body2' color='error' className='p-6 text-center'>
+              {extractApiErrorMessage(error, 'Error loading custom domains.')}
+            </Typography>
+          ) : !domains || domains.length === 0 ? (
+            <Box className='flex flex-col items-center gap-3 px-4 py-8 text-center'>
+              <Box className='flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-bg)] text-[var(--accent-text)]'>
+                <Icon icon='tabler:world-www' width={28} />
+              </Box>
+              <Typography variant='h6' fontWeight={700}>
+                No custom domains yet
+              </Typography>
+              <Typography variant='body2' color='text.secondary' className='max-w-md text-center'>
+                Build trust with custom branded links like <code>go.yourbrand.com/launch</code>.
+                Click below to configure your first domain.
+              </Typography>
+              <Button
+                variant='outlined'
+                color='primary'
+                startIcon={<Icon icon='tabler:plus' width={16} />}
+                onClick={() => setAddOpen(true)}
+              >
+                Add Your Domain
+              </Button>
+            </Box>
+          ) : !isCompact ? (
+              <TableContainer>
+                <Table size='medium'>
+                  <TableHead>
+                    <TableRow>
+                      <TableCell>Domain</TableCell>
+                      <TableCell align='center'>Status</TableCell>
+                      <TableCell align='center'>Routing</TableCell>
+                      <TableCell align='center'>Attached Links</TableCell>
+                      <TableCell>Fallbacks</TableCell>
+                      <TableCell>Added</TableCell>
+                      <TableCell align='right'>Actions</TableCell>
                     </TableRow>
-                  ))
-                ) : isError ? (
-                  <TableRow>
-                    <TableCell colSpan={7} align='center'>
-                      <Typography variant='body2' color='error'>
-                        {extractApiErrorMessage(error, 'Error loading custom domains.')}
-                      </Typography>
-                    </TableCell>
-                  </TableRow>
-                ) : !domains || domains.length === 0 ? (
-                  <TableRow>
-                    <TableCell colSpan={7} align='center' sx={{ py: 8 }}>
-                      <Box className='flex flex-col items-center gap-3'>
-                        <Box className='flex h-12 w-12 items-center justify-center rounded-2xl bg-[var(--surface-bg)] text-[var(--accent-text)]'>
-                          <Icon icon='tabler:world-www' width={28} />
-                        </Box>
-                        <Typography variant='h6' fontWeight={700}>
-                          No custom domains yet
-                        </Typography>
-                        <Typography variant='body2' color='text.secondary' className='max-w-md text-center'>
-                          Build trust with custom branded links like <code>go.yourbrand.com/launch</code>.
-                          Click below to configure your first domain.
-                        </Typography>
-                        <Button
-                          variant='outlined'
-                          color='primary'
-                          startIcon={<Icon icon='tabler:plus' width={16} />}
-                          onClick={() => setAddOpen(true)}
-                        >
-                          Add Your Domain
-                        </Button>
-                      </Box>
-                    </TableCell>
-                  </TableRow>
-                ) : (
-                  domains.map(d => (
-                    <TableRow key={d.id} hover>
-                      <TableCell>
-                        <Box className='flex items-center gap-2'>
-                          <Icon icon='tabler:world' width={18} className='text-stone-400' />
-                          <Typography variant='body2' fontWeight={700} className='font-mono'>
-                            {d.domain}
-                          </Typography>
-                        </Box>
-                      </TableCell>
+                  </TableHead>
+                  <TableBody>
+                    {domains.map(d => (
+                      <TableRow key={d.id} hover>
+                        <TableCell>
+                          <Box className='flex items-center gap-2'>
+                            <Icon icon='tabler:world' width={18} className='text-stone-400' />
+                            <Typography variant='body2' fontWeight={700} className='font-mono'>
+                              {d.domain}
+                            </Typography>
+                          </Box>
+                        </TableCell>
 
-                      <TableCell align='center'>
-                        {d.is_verified ? (
-                          <Chip
-                            size='small'
-                            label='Verified'
-                            color='success'
-                            icon={<Icon icon='tabler:check' width={14} />}
-                            variant='outlined'
-                          />
-                        ) : (
-                          <Chip
-                            size='small'
-                            label='Pending DNS'
-                            color='warning'
-                            icon={<Icon icon='tabler:clock' width={14} />}
-                            variant='outlined'
-                            onClick={() => setDnsTarget(d)}
-                            sx={{ cursor: 'pointer' }}
-                          />
-                        )}
-                      </TableCell>
-
-                      <TableCell align='center'>
-                        <Tooltip title={d.is_active ? 'Active — links resolve' : 'Paused — links return 404'}>
-                          <Switch
-                            size='small'
-                            checked={d.is_active}
-                            onChange={() => void handleToggleActive(d)}
-                            disabled={updateMutation.isPending}
-                          />
-                        </Tooltip>
-                      </TableCell>
-
-                      <TableCell align='center'>
-                        <Typography variant='body2' fontWeight={600} className='tabular-nums'>
-                          {d.links_count}
-                        </Typography>
-                      </TableCell>
-
-                      <TableCell>
-                        <Box className='flex flex-col text-xs'>
-                          {d.root_redirect_url ? (
-                            <span className='truncate text-stone-600 dark:text-stone-300' title={`Root /: ${d.root_redirect_url}`}>
-                              / → {d.root_redirect_url}
-                            </span>
+                        <TableCell align='center'>
+                          {d.is_verified ? (
+                            <Chip
+                              size='small'
+                              label='Verified'
+                              color='success'
+                              icon={<Icon icon='tabler:check' width={14} />}
+                              variant='outlined'
+                            />
                           ) : (
-                            <span className='text-stone-400'>Root /: 404</span>
-                          )}
-                          {d.custom_404_url ? (
-                            <span className='truncate text-stone-600 dark:text-stone-300' title={`404: ${d.custom_404_url}`}>
-                              404 → {d.custom_404_url}
-                            </span>
-                          ) : null}
-                        </Box>
-                      </TableCell>
-
-                      <TableCell>
-                        <Typography variant='caption' color='text.secondary'>
-                          {formatDateTime(d.created_at)}
-                        </Typography>
-                      </TableCell>
-
-                      <TableCell align='right'>
-                        <Box className='flex items-center justify-end gap-1'>
-                          <Tooltip title='DNS Instructions & Verification'>
-                            <IconButton
+                            <Chip
                               size='small'
-                              aria-label='DNS Instructions & Verification'
+                              label='Pending DNS'
+                              color='warning'
+                              icon={<Icon icon='tabler:clock' width={14} />}
+                              variant='outlined'
                               onClick={() => setDnsTarget(d)}
-                            >
-                              <Icon icon='tabler:shield-cog' width={16} />
-                            </IconButton>
-                          </Tooltip>
-                          <Tooltip title='Configure Fallbacks & Settings'>
-                            <IconButton
+                              sx={{ cursor: 'pointer' }}
+                            />
+                          )}
+                        </TableCell>
+
+                        <TableCell align='center'>
+                          <Tooltip title={d.is_active ? 'Active — links resolve' : 'Paused — links return 404'}>
+                            <Switch
                               size='small'
-                              aria-label='Configure Fallbacks & Settings'
-                              onClick={() => setEditTarget(d)}
-                            >
-                              <Icon icon='tabler:edit' width={16} />
-                            </IconButton>
+                              checked={d.is_active}
+                              onChange={() => void handleToggleActive(d)}
+                              disabled={updateMutation.isPending}
+                            />
                           </Tooltip>
-                          <Tooltip title='Delete Domain'>
-                            <IconButton
-                              size='small'
-                              color='error'
-                              aria-label='Delete Domain'
-                              onClick={() => setDeleteTarget(d)}
-                            >
-                              <Icon icon='tabler:trash' width={16} />
-                            </IconButton>
-                          </Tooltip>
-                        </Box>
-                      </TableCell>
-                    </TableRow>
-                  ))
-                )}
-              </TableBody>
-            </Table>
-          </TableContainer>
+                        </TableCell>
+
+                        <TableCell align='center'>
+                          <Typography variant='body2' fontWeight={600} className='tabular-nums'>
+                            {d.links_count}
+                          </Typography>
+                        </TableCell>
+
+                        <TableCell>
+                          <Box className='flex flex-col text-xs'>
+                            {d.root_redirect_url ? (
+                              <span className='truncate text-stone-600 dark:text-stone-300' title={`Root /: ${d.root_redirect_url}`}>
+                                / → {d.root_redirect_url}
+                              </span>
+                            ) : (
+                              <span className='text-stone-400'>Root /: 404</span>
+                            )}
+                            {d.custom_404_url ? (
+                              <span className='truncate text-stone-600 dark:text-stone-300' title={`404: ${d.custom_404_url}`}>
+                                404 → {d.custom_404_url}
+                              </span>
+                            ) : null}
+                          </Box>
+                        </TableCell>
+
+                        <TableCell>
+                          <Typography variant='caption' color='text.secondary'>
+                            {formatDateTime(d.created_at)}
+                          </Typography>
+                        </TableCell>
+
+                        <TableCell align='right'>
+                          <Box className='flex items-center justify-end gap-1'>
+                            <Tooltip title='DNS Instructions & Verification'>
+                              <IconButton
+                                size='small'
+                                aria-label='DNS Instructions & Verification'
+                                onClick={() => setDnsTarget(d)}
+                              >
+                                <Icon icon='tabler:shield-cog' width={16} />
+                              </IconButton>
+                            </Tooltip>
+                            <Tooltip title='Configure Fallbacks & Settings'>
+                              <IconButton
+                                size='small'
+                                aria-label='Configure Fallbacks & Settings'
+                                onClick={() => setEditTarget(d)}
+                              >
+                                <Icon icon='tabler:edit' width={16} />
+                              </IconButton>
+                            </Tooltip>
+                            <Tooltip title='Delete Domain'>
+                              <IconButton
+                                size='small'
+                                color='error'
+                                aria-label='Delete Domain'
+                                onClick={() => setDeleteTarget(d)}
+                              >
+                                <Icon icon='tabler:trash' width={16} />
+                              </IconButton>
+                            </Tooltip>
+                          </Box>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </TableContainer>
+          ) : (
+              <Box className='flex flex-col gap-3 p-3.5'>
+                {domains.map(d => (
+                  <Box
+                    key={d.id}
+                    data-testid={`domain-card-${d.id}`}
+                    className='rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5'
+                  >
+                    <Box className='flex items-start justify-between gap-2'>
+                      <Box className='flex min-w-0 items-center gap-2'>
+                        <Icon icon='tabler:world' width={18} className='shrink-0 text-stone-400' />
+                        <Typography variant='body2' fontWeight={700} className='break-all font-mono'>
+                          {d.domain}
+                        </Typography>
+                      </Box>
+                      {d.is_verified ? (
+                        <Chip
+                          size='small'
+                          label='Verified'
+                          color='success'
+                          icon={<Icon icon='tabler:check' width={14} />}
+                          variant='outlined'
+                        />
+                      ) : (
+                        <Chip
+                          size='small'
+                          label='Pending DNS'
+                          color='warning'
+                          icon={<Icon icon='tabler:clock' width={14} />}
+                          variant='outlined'
+                          onClick={() => setDnsTarget(d)}
+                          sx={{ cursor: 'pointer' }}
+                        />
+                      )}
+                    </Box>
+
+                    <Box className='mt-2.5 flex flex-col gap-1 text-xs'>
+                      <span className='truncate text-stone-600 dark:text-stone-300'>
+                        {d.root_redirect_url ? `/ → ${d.root_redirect_url}` : 'Root /: 404'}
+                      </span>
+                      {d.custom_404_url ? (
+                        <span className='truncate text-stone-600 dark:text-stone-300'>
+                          404 → {d.custom_404_url}
+                        </span>
+                      ) : null}
+                    </Box>
+
+                    <Box className='mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5'>
+                      <Box className='flex items-center gap-2'>
+                        <Switch
+                          size='small'
+                          checked={d.is_active}
+                          onChange={() => void handleToggleActive(d)}
+                          disabled={updateMutation.isPending}
+                          inputProps={{ 'aria-label': `Toggle active for ${d.domain}` }}
+                        />
+                        <Typography variant='caption' color='text.secondary' className='tabular-nums'>
+                          {d.links_count} link(s)
+                        </Typography>
+                      </Box>
+
+                      <Box className='flex items-center gap-1'>
+                        <IconButton
+                          size='small'
+                          aria-label='DNS Instructions & Verification'
+                          onClick={() => setDnsTarget(d)}
+                        >
+                          <Icon icon='tabler:shield-cog' width={17} />
+                        </IconButton>
+                        <IconButton
+                          size='small'
+                          aria-label='Configure Fallbacks & Settings'
+                          onClick={() => setEditTarget(d)}
+                        >
+                          <Icon icon='tabler:edit' width={17} />
+                        </IconButton>
+                        <IconButton
+                          size='small'
+                          color='error'
+                          aria-label='Delete Domain'
+                          onClick={() => setDeleteTarget(d)}
+                        >
+                          <Icon icon='tabler:trash' width={17} />
+                        </IconButton>
+                      </Box>
+                    </Box>
+                  </Box>
+                ))}
+              </Box>
+          )}
         </CardContent>
       </Card>
 

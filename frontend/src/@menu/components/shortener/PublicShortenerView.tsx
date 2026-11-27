@@ -337,7 +337,8 @@ export default function PublicShortenerView() {
                 variant='contained'
                 size='large'
                 disabled={submitting}
-                sx={{ minWidth: 168, height: 48, flexShrink: 0 }}
+                className='w-full sm:w-auto'
+                sx={{ minWidth: { sm: 168 }, height: 48, flexShrink: 0 }}
                 startIcon={<Icon icon='tabler:sparkles' width={19} />}
               >
                 {submitting ? 'Shortening...' : 'Shorten URL'}
@@ -348,7 +349,7 @@ export default function PublicShortenerView() {
               <Box
                 role='tablist'
                 aria-label='Composer options'
-                className='inline-flex flex-wrap items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1'
+                className='inline-flex max-w-full flex-wrap items-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-1'
               >
                 {COMPOSER_TABS.map(tab => {
                   const selected = composerTab === tab.id
@@ -669,7 +670,7 @@ export default function PublicShortenerView() {
                     SHORTENED LINK READY
                   </Typography>
                   {isSafeHttpUrl(result.short_url) ? (
-                    <Typography variant='h6' className='mt-0.5 truncate font-mono'>
+                    <Typography variant='h6' className='mt-0.5 break-all font-mono sm:truncate'>
                       <a
                         href={result.short_url}
                         target='_blank'
@@ -763,7 +764,7 @@ export default function PublicShortenerView() {
                 </Box>
 
                 {isSafeHttpUrl(result.short_url) && (
-                  <Box className='flex flex-col items-center self-start rounded-xl border border-[var(--border-hairline)] bg-white p-2 sm:self-center'>
+                  <Box className='flex flex-col items-center self-center rounded-xl border border-[var(--border-hairline)] bg-white p-2'>
                     <canvas
                       ref={inlineQrRef}
                       aria-label={`Inline QR code for ${result.short_code}`}
@@ -821,7 +822,7 @@ export default function PublicShortenerView() {
                 return (
                   <Box
                     key={item.short_code}
-                    className='flex flex-col justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5'
+                    className='flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5'
                   >
                     <Box className='min-w-0'>
                       <Box className='flex items-center justify-between gap-2'>

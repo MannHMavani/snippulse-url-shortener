@@ -179,7 +179,7 @@ export default function BlocklistTab() {
 
       {/* Blocked Domains Table */}
       <Box className='flex flex-col gap-3'>
-        <Box className='flex items-center justify-between gap-3'>
+        <Box className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
           <Typography variant='subtitle2' fontWeight={700}>
             Enforced Blocklist ({data?.total || 0})
           </Typography>
@@ -207,6 +207,7 @@ export default function BlocklistTab() {
 
         <TableContainer
           sx={{
+            display: { xs: 'none', md: 'block' },
             border: '1px solid',
             borderColor: 'divider',
             borderRadius: 2.5,
@@ -288,10 +289,65 @@ export default function BlocklistTab() {
             </TableBody>
           </Table>
         </TableContainer>
+
+        <Box sx={{ display: { xs: 'flex', md: 'none' } }} className='flex-col gap-2.5'>
+          {isLoading ? (
+            <Box className='flex justify-center py-6'>
+              <CircularProgress size={26} />
+            </Box>
+          ) : !data?.items.length ? (
+            <Box className='flex flex-col items-center justify-center gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-6 text-center'>
+              <Icon icon='tabler:shield-check' width={32} className='text-emerald-500' />
+              <Typography variant='body2' fontWeight={600} color='text.primary'>
+                No blocked domains match your search
+              </Typography>
+            </Box>
+          ) : (
+            data.items.map(b => (
+              <Box
+                key={b.id}
+                data-testid={`blocklist-card-${b.id}`}
+                className='rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5'
+              >
+                <Typography
+                  variant='body2'
+                  fontWeight={700}
+                  fontFamily='monospace'
+                  color='error.main'
+                  className='break-all'
+                >
+                  {b.domain}
+                </Typography>
+                <Typography variant='caption' color='text.secondary' display='block' className='mt-1'>
+                  {b.reason || 'No description provided'}
+                </Typography>
+                <Box className='mt-2.5 flex items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2'>
+                  <Typography variant='caption' color='text.secondary'>
+                    {formatDateTime(b.created_at)}
+                  </Typography>
+                  <Button
+                    size='small'
+                    variant='outlined'
+                    color='error'
+                    onClick={() => setSelectedToDelete(b)}
+                    sx={{ fontSize: 11, textTransform: 'none', py: 0.25, px: 1.25, borderRadius: 1.5 }}
+                  >
+                    Unblock
+                  </Button>
+                </Box>
+              </Box>
+            ))
+          )}
+        </Box>
       </Box>
 
       {/* Delete Confirmation Modal */}
-      <Dialog open={Boolean(selectedToDelete)} onClose={() => setSelectedToDelete(null)}>
+      <Dialog
+        open={Boolean(selectedToDelete)}
+        onClose={() => setSelectedToDelete(null)}
+        maxWidth='xs'
+        fullWidth
+      >
         <DialogTitle sx={{ fontWeight: 700 }}>Unblock Domain?</DialogTitle>
         <DialogContent>
           <Typography variant='body2' color='text.secondary'>

@@ -138,7 +138,7 @@ export default function LinkAnalyticsView({ linkId }: LinkAnalyticsViewProps) {
                 </a>
               </Typography>
             )}
-            <Typography variant='caption' color='text.secondary' display='block' className='mt-1'>
+            <Typography variant='caption' color='text.secondary' display='block' className='mt-1 break-all'>
               Destination: {truncateDisplayUrl(link.original_url, 80)} • Created{' '}
               {formatDateTime(link.created_at)}
             </Typography>
@@ -240,7 +240,7 @@ export default function LinkAnalyticsView({ linkId }: LinkAnalyticsViewProps) {
           <Grid item xs={12} lg={8}>
             <Card>
               <CardContent className='p-5'>
-                <Box className='mb-3 flex items-center justify-between gap-2'>
+                <Box className='mb-3 flex flex-wrap items-center justify-between gap-2'>
                   <Box className='flex items-center gap-2'>
                     <Typography variant='subtitle1' fontWeight={700}>
                       Live Click Map (/{link.short_code})

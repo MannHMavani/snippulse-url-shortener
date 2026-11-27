@@ -114,7 +114,7 @@ export default function LiveAnalyticsView() {
           </Typography>
         </Box>
 
-        <Box className='flex flex-wrap items-center gap-2'>
+        <Box className='flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center'>
           {customDomains && customDomains.length > 0 && (
             <Select
               size='small'
@@ -127,7 +127,7 @@ export default function LiveAnalyticsView() {
                 setSelectedCountry(null)
                 setHighlightedEventKey(null)
               }}
-              sx={{ minWidth: 180 }}
+              sx={{ width: { xs: '100%', sm: 180 } }}
             >
               <MenuItem value='all'>All Domains</MenuItem>
               <MenuItem value={0}>Default Domain</MenuItem>
@@ -149,7 +149,7 @@ export default function LiveAnalyticsView() {
               setSelectedCountry(null)
               setHighlightedEventKey(null)
             }}
-            sx={{ minWidth: 200 }}
+            sx={{ width: { xs: '100%', sm: 210 } }}
           >
             <MenuItem value='all'>All Short Links</MenuItem>
             {filteredLinks.map(item => (
@@ -159,26 +159,28 @@ export default function LiveAnalyticsView() {
             ))}
           </Select>
 
-          <Button
-            variant='outlined'
-            size='small'
-            onClick={togglePause}
-            startIcon={<Icon icon={paused ? 'tabler:play' : 'tabler:pause'} width={16} />}
-            sx={{ height: 38 }}
-          >
-            {paused ? 'Resume' : 'Pause'}
-          </Button>
+          <Box className='flex flex-wrap items-center gap-2'>
+            <Button
+              variant='outlined'
+              size='small'
+              onClick={togglePause}
+              startIcon={<Icon icon={paused ? 'tabler:play' : 'tabler:pause'} width={16} />}
+              sx={{ height: 38 }}
+            >
+              {paused ? 'Resume' : 'Pause'}
+            </Button>
 
-          <Button
-            component={Link}
-            href='/dashboard'
-            variant='outlined'
-            size='small'
-            startIcon={<Icon icon='tabler:arrow-left' width={16} />}
-            sx={{ height: 38 }}
-          >
-            Dashboard
-          </Button>
+            <Button
+              component={Link}
+              href='/dashboard'
+              variant='outlined'
+              size='small'
+              startIcon={<Icon icon='tabler:arrow-left' width={16} />}
+              sx={{ height: 38 }}
+            >
+              Dashboard
+            </Button>
+          </Box>
         </Box>
       </Box>
 

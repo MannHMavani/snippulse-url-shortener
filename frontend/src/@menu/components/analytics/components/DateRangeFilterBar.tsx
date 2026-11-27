@@ -140,6 +140,12 @@ export default function DateRangeFilterBar({
             onChange({ days: nextVal })
           }
         }}
+        sx={{
+          '& .MuiToggleButton-root': {
+            px: { xs: 1.1, sm: 1.5 },
+            fontSize: { xs: '0.75rem', sm: '0.8125rem' }
+          }
+        }}
       >
         <ToggleButton value={7}>{compact ? '7D' : '7 Days'}</ToggleButton>
         <ToggleButton value={30}>{compact ? '30D' : '30 Days'}</ToggleButton>
@@ -176,7 +182,8 @@ export default function DateRangeFilterBar({
           paper: {
             sx: {
               mt: 1,
-              width: 332,
+              width: { xs: 'min(332px, calc(100vw - 24px))', sm: 332 },
+              maxWidth: 'calc(100vw - 24px)',
               p: 2,
               borderRadius: 3,
               border: '1px solid',

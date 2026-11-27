@@ -186,21 +186,34 @@ export default function WorldClickMap({
       {/* Region Quick-Zoom Presets */}
       {!compact && (
         <Box className='flex flex-wrap items-center justify-between gap-2'>
-          <ButtonGroup size='small' variant='outlined' aria-label='Map region presets'>
+          <Box
+            role='group'
+            aria-label='Map region presets'
+            className='flex flex-wrap items-center gap-1.5'
+          >
             {MAP_REGION_PRESETS.map(preset => (
               <Button
                 key={preset.id}
+                size='small'
                 variant={activePreset === preset.id ? 'contained' : 'outlined'}
                 onClick={() => applyPreset(preset.id, preset.viewport)}
-                sx={{ fontSize: '0.75rem', px: 1.5, py: 0.4 }}
+                sx={{
+                  fontSize: '0.75rem',
+                  px: { xs: 1.15, sm: 1.5 },
+                  py: 0.4,
+                  minWidth: 0
+                }}
               >
                 {preset.label}
               </Button>
             ))}
-          </ButtonGroup>
+          </Box>
 
           <Typography variant='caption' color='text.secondary' className='hidden sm:inline'>
             Scroll to zoom · Click pins to inspect
+          </Typography>
+          <Typography variant='caption' color='text.secondary' className='sm:hidden'>
+            Pinch or +/- to zoom · Tap pins to inspect
           </Typography>
         </Box>
       )}
@@ -212,9 +225,76 @@ export default function WorldClickMap({
           height: compact ? 270 : { xs: 280, sm: 370, md: 420 },
           cursor: zoom > 1.02 ? (dragging ? 'grabbing' : 'grab') : 'default',
           userSelect: 'none',
-          touchAction: 'none'
+          touchAction: zoom > 1.02 ? 'none' : 'pan-y'
         }}
         onWheel={handleWheel}
+        onTouchStart={e => {
+          if (e.touches.length === 2) {
+            const dx = e.touches[0].clientX - e.touches[1].clientX
+            const dy = e.touches[0].clientY - e.touches[1].clientY
+            setDragOrigin({
+              clientX: Math.hypot(dx, dy),
+              clientY: 0,
+              vpX: viewport.x,
+              vpY: viewport.y
+            })
+            return
+          }
+          if (e.touches.length === 1 && zoom > 1.02) {
+            setDragging(true)
+            setDragOrigin({
+              clientX: e.touches[0].clientX,
+              clientY: e.touches[0].clientY,
+              vpX: viewport.x,
+              vpY: viewport.y
+            })
+          }
+        }}
+        onTouchMove={e => {
+          if (!svgRef.current) return
+          const rect = svgRef.current.getBoundingClientRect()
+          if (rect.width <= 0 || rect.height <= 0) return
+
+          if (e.touches.length === 2 && dragOrigin && dragOrigin.clientY === 0 && dragOrigin.clientX > 0) {
+            const dx = e.touches[0].clientX - e.touches[1].clientX
+            const dy = e.touches[0].clientY - e.touches[1].clientY
+            const dist = Math.hypot(dx, dy)
+            const ratio = dist / dragOrigin.clientX
+            const midX = ((e.touches[0].clientX + e.touches[1].clientX) / 2 - rect.left) / rect.width
+            const midY = ((e.touches[0].clientY + e.touches[1].clientY) / 2 - rect.top) / rect.height
+            setActivePreset('')
+            setViewport(prev => {
+              const nextW = Math.max(WORLD_MAP_WIDTH / 4, Math.min(WORLD_MAP_WIDTH, prev.w / Math.max(0.85, Math.min(1.15, ratio))))
+              const nextH = nextW * (WORLD_MAP_HEIGHT / WORLD_MAP_WIDTH)
+              const focusX = prev.x + midX * prev.w
+              const focusY = prev.y + midY * prev.h
+              return clampViewport({
+                x: focusX - midX * nextW,
+                y: focusY - midY * nextH,
+                w: nextW,
+                h: nextH
+              })
+            })
+            setDragOrigin({ clientX: dist, clientY: 0, vpX: viewport.x, vpY: viewport.y })
+            return
+          }
+
+          if (e.touches.length === 1 && dragging && dragOrigin && zoom > 1.02) {
+            const dxSvg = ((e.touches[0].clientX - dragOrigin.clientX) / rect.width) * viewport.w
+            const dySvg = ((e.touches[0].clientY - dragOrigin.clientY) / rect.height) * viewport.h
+            setViewport(prev =>
+              clampViewport({
+                ...prev,
+                x: dragOrigin.vpX - dxSvg,
+                y: dragOrigin.vpY - dySvg
+              })
+            )
+          }
+        }}
+        onTouchEnd={() => {
+          setDragging(false)
+          setDragOrigin(null)
+        }}
         onMouseDown={e => {
           if (zoom <= 1.02) return
           setDragging(true)
@@ -373,7 +453,7 @@ export default function WorldClickMap({
         </svg>
 
         {/* Top-left hover tooltip / active filter indicator */}
-        <Box className='pointer-events-none absolute left-3 top-3 flex flex-wrap items-center gap-2'>
+        <Box className='pointer-events-none absolute left-3 top-3 flex max-w-[calc(100%-24px)] flex-wrap items-center gap-2'>
           {hoveredCountry ? (
             <Box
               className='rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-3 py-1.5 shadow-sm'
@@ -405,11 +485,11 @@ export default function WorldClickMap({
           )}
         </Box>
 
-        {/* Inspected Beacon Popover Card */}
+        {/* Inspected Beacon Popover Card (Desktop sm+ floating overlay) */}
         {inspectedBeacon && (
           <Box
             data-testid='beacon-inspector-card'
-            className='absolute right-3 top-3 z-10 w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 shadow-md'
+            className='absolute right-3 top-3 z-10 hidden w-64 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 shadow-md sm:block'
             sx={{ backdropFilter: 'blur(8px)' }}
           >
             <Box className='mb-1 flex items-start justify-between gap-2'>
@@ -532,6 +612,43 @@ export default function WorldClickMap({
           )}
         </Box>
       </Box>
+
+      {/* Mobile Inspected Beacon Card (Docked below map on < sm to avoid overlay collisions) */}
+      {inspectedBeacon && (
+        <Box
+          data-testid='beacon-inspector-card-mobile'
+          className='rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3 shadow-sm sm:hidden'
+        >
+          <Box className='mb-1 flex items-start justify-between gap-2'>
+            <Typography variant='caption' fontWeight={800} className='break-all font-mono text-[var(--accent-text)]'>
+              {inspectedBeacon.domain
+                ? `${inspectedBeacon.domain}/${inspectedBeacon.shortCode}`
+                : `/${inspectedBeacon.shortCode}`}
+            </Typography>
+            <IconButton
+              size='small'
+              aria-label='Close beacon inspector'
+              onClick={() => {
+                setInspectedBeacon(null)
+                onSelectBeacon?.(null)
+              }}
+              sx={{ p: 0.25 }}
+            >
+              <Icon icon='tabler:x' width={14} />
+            </IconButton>
+          </Box>
+          <Typography variant='caption' fontWeight={600} display='block' color='text.primary'>
+            {inspectedBeacon.city
+              ? `${inspectedBeacon.city}, ${COUNTRY_BY_ISO2[inspectedBeacon.iso2]?.name ?? inspectedBeacon.iso2}`
+              : (COUNTRY_BY_ISO2[inspectedBeacon.iso2]?.name ?? inspectedBeacon.iso2)}
+          </Typography>
+          <Typography variant='caption' color='text.secondary' display='block' className='mt-1'>
+            {inspectedBeacon.deviceType} · {inspectedBeacon.browser} on {inspectedBeacon.os} ·{' '}
+            {inspectedBeacon.referrerDomain || 'Direct'} ·{' '}
+            {formatRelativeTime(inspectedBeacon.clickedAt)}
+          </Typography>
+        </Box>
+      )}
 
       {/* Top Active Regions Strip */}
       {topCountries.length > 0 && (

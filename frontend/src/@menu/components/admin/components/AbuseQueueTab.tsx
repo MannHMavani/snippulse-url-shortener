@@ -162,9 +162,10 @@ export default function AbuseQueueTab() {
         </Alert>
       )}
 
-      {/* Reports Table */}
+      {/* Reports Table (Desktop) */}
       <TableContainer
         sx={{
+          display: { xs: 'none', md: 'block' },
           border: '1px solid',
           borderColor: 'divider',
           borderRadius: 2.5,
@@ -434,6 +435,170 @@ export default function AbuseQueueTab() {
           </TableBody>
         </Table>
       </TableContainer>
+
+      {/* Reports Cards (Mobile & Tablet < md) */}
+      <Box sx={{ display: { xs: 'flex', md: 'none' } }} className='flex-col gap-3'>
+        {isLoading ? (
+          <Box className='flex justify-center py-8'>
+            <CircularProgress size={28} />
+          </Box>
+        ) : !data?.items.length ? (
+          <Box className='flex flex-col items-center justify-center gap-1.5 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] py-8 text-center'>
+            <Icon icon='tabler:shield-check' width={36} className='text-emerald-500' />
+            <Typography variant='body2' fontWeight={600} color='text.primary'>
+              No abuse reports found
+            </Typography>
+            <Typography variant='caption' color='text.secondary'>
+              The moderation queue is currently clear for this filter.
+            </Typography>
+          </Box>
+        ) : (
+          data.items.map(rep => {
+            const scan = scanResult[rep.id]
+            const isScanning = scanningId === rep.id
+            return (
+              <Box
+                key={rep.id}
+                data-testid={`abuse-report-card-${rep.id}`}
+                className='rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-3.5'
+              >
+                <Box className='flex flex-wrap items-start justify-between gap-2'>
+                  <Box className='flex min-w-0 flex-wrap items-center gap-1.5'>
+                    <Typography variant='body2' fontWeight={700} fontFamily='monospace'>
+                      {rep.short_code}
+                    </Typography>
+                    {rep.open_sibling_count > 1 && (
+                      <Chip
+                        label={`${rep.open_sibling_count} open`}
+                        size='small'
+                        color='warning'
+                        sx={{ height: 18, fontSize: 10, fontWeight: 700 }}
+                      />
+                    )}
+                    <Chip
+                      label={rep.reason.toUpperCase()}
+                      size='small'
+                      sx={{
+                        height: 20,
+                        fontSize: 10,
+                        fontWeight: 700,
+                        bgcolor:
+                          rep.reason === 'phishing'
+                            ? 'error.light'
+                            : rep.reason === 'malware'
+                              ? 'error.main'
+                              : 'warning.light',
+                        color: rep.reason === 'malware' ? 'common.white' : 'text.primary'
+                      }}
+                    />
+                  </Box>
+                  <Chip
+                    label={rep.status.toUpperCase()}
+                    size='small'
+                    color={
+                      rep.status === 'open'
+                        ? 'warning'
+                        : rep.status === 'resolved'
+                          ? 'success'
+                          : 'default'
+                    }
+                    sx={{ height: 20, fontSize: 10, fontWeight: 700 }}
+                  />
+                </Box>
+
+                {rep.details && (
+                  <Typography variant='caption' color='text.secondary' display='block' className='mt-1.5'>
+                    {rep.details}
+                  </Typography>
+                )}
+
+                <Typography
+                  variant='caption'
+                  component='code'
+                  className='mt-2 block break-all rounded bg-[var(--code-bg)] px-1.5 py-1 font-mono text-[11px]'
+                  sx={{ color: 'text.primary' }}
+                >
+                  {rep.link_original_url || '(Link no longer exists)'}
+                </Typography>
+
+                <Box className='mt-2 flex flex-wrap items-center justify-between gap-2 text-xs'>
+                  <Typography variant='caption' color='text.secondary'>
+                    {formatDateTime(rep.created_at)}
+                  </Typography>
+                  {scan ? (
+                    <Chip
+                      icon={
+                        <Icon
+                          icon={scan.safe ? 'tabler:shield-check' : 'tabler:alert-triangle'}
+                          width={14}
+                        />
+                      }
+                      label={
+                        scan.safe
+                          ? 'Clean'
+                          : `Threat: ${scan.threat_types.join(', ') || scan.blocked_by}`
+                      }
+                      size='small'
+                      color={scan.safe ? 'success' : 'error'}
+                      sx={{ height: 22, fontSize: 11, fontWeight: 600 }}
+                    />
+                  ) : (
+                    <Button
+                      size='small'
+                      variant='outlined'
+                      disabled={isScanning || !rep.link_original_url}
+                      onClick={() => handleInlineScan(rep)}
+                      startIcon={
+                        isScanning ? <CircularProgress size={12} /> : <Icon icon='tabler:scan' width={14} />
+                      }
+                      sx={{ fontSize: 11, textTransform: 'none', py: 0.25, px: 1, borderRadius: 1.5 }}
+                    >
+                      Scan Threat
+                    </Button>
+                  )}
+                </Box>
+
+                <Box className='mt-2.5 flex flex-wrap items-center justify-end gap-1.5 border-t border-[var(--border-hairline)] pt-2'>
+                  {rep.status === 'open' ? (
+                    <>
+                      <Button
+                        size='small'
+                        variant='contained'
+                        color='warning'
+                        onClick={() => handleOpenAction(rep, 'pause_and_resolve')}
+                        sx={{ fontSize: 11, textTransform: 'none', py: 0.25, px: 1.25, borderRadius: 1.5, fontWeight: 600 }}
+                      >
+                        Pause
+                      </Button>
+                      <Button
+                        size='small'
+                        variant='outlined'
+                        color='error'
+                        onClick={() => handleOpenAction(rep, 'delete_and_block')}
+                        sx={{ fontSize: 11, textTransform: 'none', py: 0.25, px: 1.25, borderRadius: 1.5, fontWeight: 600 }}
+                      >
+                        Block
+                      </Button>
+                      <Button
+                        size='small'
+                        variant='text'
+                        onClick={() => handleOpenAction(rep, 'dismiss')}
+                        sx={{ fontSize: 11, textTransform: 'none', py: 0.25, px: 1.25, color: 'text.secondary' }}
+                      >
+                        Dismiss
+                      </Button>
+                    </>
+                  ) : (
+                    <Typography variant='caption' color='text.secondary'>
+                      Reviewed {rep.reviewed_by_email ? `by ${rep.reviewed_by_email}` : ''}
+                    </Typography>
+                  )}
+                </Box>
+              </Box>
+            )
+          })
+        )}
+      </Box>
 
       {/* Confirmation & Note Modal */}
       <Dialog open={Boolean(selectedReport && actionToApply)} onClose={handleCloseDialog} maxWidth='sm' fullWidth>

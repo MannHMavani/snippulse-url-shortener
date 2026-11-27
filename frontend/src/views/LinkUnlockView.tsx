@@ -100,7 +100,7 @@ export default function LinkUnlockView() {
 
   if (!safeCode) {
     return (
-      <Box className='relative flex min-h-screen items-center justify-center p-6 bg-[var(--background-default)]'>
+      <Box className='relative flex min-h-screen items-center justify-center px-4 pt-16 pb-6 sm:p-6 bg-[var(--background-default)]'>
         <Box className='absolute top-6 right-6'>
           <ThemeSwitcher />
         </Box>
@@ -120,14 +120,14 @@ export default function LinkUnlockView() {
   }
 
   return (
-    <Box className='relative flex min-h-screen items-center justify-center p-4 bg-[var(--background-default)]'>
-      <Box className='absolute top-6 right-6'>
+    <Box className='relative flex min-h-screen items-center justify-center px-4 pt-16 pb-6 sm:p-4 bg-[var(--background-default)]'>
+      <Box className='absolute top-4 right-4 sm:top-6 sm:right-6'>
         <ThemeSwitcher />
       </Box>
 
       <Card className='w-full max-w-md border border-[var(--border-subtle)] bg-[var(--background-paper)] shadow-2xl rounded-2xl overflow-hidden'>
         <Box className='h-2 bg-gradient-to-r from-indigo-500 via-purple-500 to-pink-500' />
-        <CardContent className='p-8 flex flex-col items-center text-center'>
+        <CardContent className='p-5 sm:p-8 flex flex-col items-center text-center'>
           {loadingGate ? (
             <Box className='py-12 flex flex-col items-center gap-4'>
               <CircularProgress size={40} />

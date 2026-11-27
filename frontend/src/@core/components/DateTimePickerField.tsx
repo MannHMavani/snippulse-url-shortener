@@ -200,7 +200,8 @@ export default function DateTimePickerField({
           paper: {
             sx: {
               mt: 1,
-              width: 320,
+              width: { xs: 'min(320px, calc(100vw - 24px))', sm: 320 },
+              maxWidth: 'calc(100vw - 24px)',
               p: 2,
               borderRadius: 3,
               border: '1px solid',
@@ -308,7 +309,7 @@ export default function DateTimePickerField({
 
           {/* Time Picker Strip */}
           <Box
-            className='flex items-center justify-between gap-2 pt-2.5'
+            className='flex flex-wrap items-center justify-between gap-2 pt-2.5'
             sx={{ borderTop: '1px solid', borderColor: 'divider' }}
           >
             <Box className='flex items-center gap-1 text-xs'>

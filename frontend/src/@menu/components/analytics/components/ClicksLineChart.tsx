@@ -148,7 +148,7 @@ export default function ClicksLineChart({ series }: ClicksLineChartProps) {
       <Box className='relative w-full'>
         <svg
           viewBox={`0 0 ${width} ${height}`}
-          className='h-56 w-full overflow-visible'
+          className='h-44 w-full overflow-visible sm:h-56'
           role='img'
           aria-label='Daily click and unique visitor chart'
         >
@@ -249,6 +249,8 @@ export default function ClicksLineChart({ series }: ClicksLineChartProps) {
                   width={hitWidth}
                   height={plotH}
                   fill='transparent'
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => setHoveredIdx(prev => (prev === idx ? null : idx))}
                   onMouseEnter={() => setHoveredIdx(idx)}
                   onMouseLeave={() => setHoveredIdx(null)}
                 />

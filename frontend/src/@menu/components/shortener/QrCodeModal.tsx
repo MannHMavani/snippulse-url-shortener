@@ -19,6 +19,8 @@ import MenuItem from '@mui/material/MenuItem'
 import Select from '@mui/material/Select'
 import Tooltip from '@mui/material/Tooltip'
 import Typography from '@mui/material/Typography'
+import { useTheme } from '@mui/material/styles'
+import useMediaQuery from '@mui/material/useMediaQuery'
 import QRCode from 'qrcode'
 
 import {
@@ -311,17 +313,20 @@ export default function QrCodeModal({
     }
   }
 
+  const theme = useTheme()
+  const isMobile = useMediaQuery(theme.breakpoints.down('sm'))
+
   return (
-    <Dialog open={open} onClose={onClose} maxWidth='xs' fullWidth>
-      <DialogTitle className='flex items-center justify-between'>
+    <Dialog open={open} onClose={onClose} maxWidth='xs' fullWidth fullScreen={isMobile}>
+      <DialogTitle className='flex items-center justify-between gap-2' sx={{ borderBottom: '1px solid', borderColor: 'divider' }}>
         <span>QR Studio</span>
-        <Typography variant='caption' color='text.secondary' className='font-mono'>
+        <Typography variant='caption' color='text.secondary' className='truncate font-mono'>
           /{shortCode}
         </Typography>
       </DialogTitle>
-      <DialogContent className='flex flex-col items-center gap-4 pt-2'>
+      <DialogContent className='flex flex-col items-center gap-4 pt-4'>
         <Box
-          className='flex h-[260px] w-[260px] items-center justify-center rounded-2xl p-3'
+          className='flex aspect-square w-full max-w-[260px] items-center justify-center rounded-2xl p-3'
           sx={{ border: '1px solid', borderColor: 'divider', bgcolor: activePreset.bg }}
         >
           {renderFailed ? (
@@ -329,12 +334,12 @@ export default function QrCodeModal({
               Unable to generate QR preview.
             </Typography>
           ) : (
-            <canvas ref={canvasRef} aria-label={`QR code for ${shortCode}`} />
+            <canvas ref={canvasRef} className='max-h-full max-w-full' aria-label={`QR code for ${shortCode}`} />
           )}
         </Box>
 
         {/* Color Presets */}
-        <Box className='flex w-full items-center justify-center gap-2'>
+        <Box className='flex w-full flex-wrap items-center justify-center gap-2'>
           {COLOR_PRESETS.map((preset, idx) => (
             <Button
               key={preset.label}

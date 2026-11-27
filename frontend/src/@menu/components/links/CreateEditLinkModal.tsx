@@ -26,6 +26,8 @@ import TextField from '@mui/material/TextField'
 import ToggleButton from '@mui/material/ToggleButton'
 import ToggleButtonGroup from '@mui/material/ToggleButtonGroup'
 import Typography from '@mui/material/Typography'
+import { useTheme } from '@mui/material/styles'
+import useMediaQuery from '@mui/material/useMediaQuery'
 
 import { fetchUrlMetadataAction } from '@/api-actions/linkActions'
 import { extractApiErrorMessage } from '@/api/api'
@@ -361,11 +363,21 @@ export default function CreateEditLinkModal({
     }
   }
 
+  const theme = useTheme()
+  const isMobile = useMediaQuery(theme.breakpoints.down('sm'))
+
   return (
-    <Dialog open={open} onClose={onClose} maxWidth='sm' fullWidth>
-      <form onSubmit={e => void handleSubmit(e)}>
-        <DialogTitle>{editingLink ? 'Edit Short Link' : 'Create Short Link'}</DialogTitle>
-        <DialogContent className='flex flex-col gap-4 pt-2'>
+    <Dialog open={open} onClose={onClose} maxWidth='sm' fullWidth fullScreen={isMobile}>
+      <form onSubmit={e => void handleSubmit(e)} className='flex h-full flex-col overflow-hidden'>
+        <DialogTitle className='flex items-center justify-between gap-2' sx={{ borderBottom: '1px solid', borderColor: 'divider' }}>
+          <span>{editingLink ? 'Edit Short Link' : 'Create Short Link'}</span>
+          {isMobile && (
+            <IconButton size='small' onClick={onClose} aria-label='Close dialog'>
+              <Icon icon='tabler:x' width={18} />
+            </IconButton>
+          )}
+        </DialogTitle>
+        <DialogContent className='flex flex-1 flex-col gap-4 overflow-y-auto pt-4'>
           <TextField
             required
             fullWidth
@@ -937,7 +949,7 @@ export default function CreateEditLinkModal({
                     {abVariants.map((variant, idx) => (
                       <Box
                         key={idx}
-                        className='grid grid-cols-12 items-center gap-2 rounded-lg border border-[var(--border-hairline)] p-2'
+                        className='grid grid-cols-1 items-center gap-2 rounded-lg border border-[var(--border-hairline)] p-2.5 sm:grid-cols-12 sm:p-2'
                       >
                         <TextField
                           size='small'
@@ -948,7 +960,7 @@ export default function CreateEditLinkModal({
                             copy[idx] = { ...copy[idx], label: e.target.value }
                             setAbVariants(copy)
                           }}
-                          className='col-span-4'
+                          className='sm:col-span-4'
                         />
                         <TextField
                           size='small'
@@ -964,7 +976,7 @@ export default function CreateEditLinkModal({
                             }
                             setAbVariants(copy)
                           }}
-                          className='col-span-3'
+                          className='sm:col-span-3'
                         />
                         <TextField
                           size='small'
@@ -976,13 +988,13 @@ export default function CreateEditLinkModal({
                             copy[idx] = { ...copy[idx], target_url: e.target.value }
                             setAbVariants(copy)
                           }}
-                          className={abVariants.length > 2 ? 'col-span-4' : 'col-span-5'}
+                          className={abVariants.length > 2 ? 'sm:col-span-4' : 'sm:col-span-5'}
                         />
                         {abVariants.length > 2 && (
                           <IconButton
                             size='small'
                             color='error'
-                            className='col-span-1'
+                            className='justify-self-end sm:col-span-1 sm:justify-self-center'
                             onClick={() => setAbVariants(abVariants.filter((_, i) => i !== idx))}
                           >
                             <Icon icon='tabler:trash' width={16} />
@@ -1043,7 +1055,7 @@ export default function CreateEditLinkModal({
 
           {formError && <Alert severity='error'>{formError}</Alert>}
         </DialogContent>
-        <DialogActions>
+        <DialogActions sx={{ borderTop: '1px solid', borderColor: 'divider', px: 3, py: 2 }}>
           <Button onClick={onClose} color='inherit' disabled={busy}>
             Cancel
           </Button>

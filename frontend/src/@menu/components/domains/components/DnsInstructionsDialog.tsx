@@ -14,6 +14,8 @@ import DialogTitle from '@mui/material/DialogTitle'
 import IconButton from '@mui/material/IconButton'
 import Tooltip from '@mui/material/Tooltip'
 import Typography from '@mui/material/Typography'
+import { useTheme } from '@mui/material/styles'
+import useMediaQuery from '@mui/material/useMediaQuery'
 
 import { extractApiErrorMessage } from '@/api/api'
 import { useToast } from '@core/hooks/useToast'
@@ -40,6 +42,9 @@ export default function DnsInstructionsDialog({
   const [copiedField, setCopiedField] = useState<string | null>(null)
   const [verifyResult, setVerifyResult] = useState<VerifyCustomDomainResult | null>(null)
   const [verifyError, setVerifyError] = useState<string | null>(null)
+
+  const theme = useTheme()
+  const isMobile = useMediaQuery(theme.breakpoints.down('sm'))
 
   if (!domain) return null
 
@@ -71,10 +76,10 @@ export default function DnsInstructionsDialog({
   }
 
   return (
-    <Dialog open={open} onClose={onClose} maxWidth='md' fullWidth>
-      <DialogTitle className='flex items-center justify-between'>
-        <Box className='flex items-center gap-2'>
-          <Typography component='span' variant='h6' fontWeight={700}>
+    <Dialog open={open} onClose={onClose} maxWidth='md' fullWidth fullScreen={isMobile}>
+      <DialogTitle className='flex items-start justify-between gap-2' sx={{ borderBottom: '1px solid', borderColor: 'divider' }}>
+        <Box className='flex min-w-0 flex-wrap items-center gap-2'>
+          <Typography component='span' variant='h6' fontWeight={700} className='break-all'>
             DNS Configuration: {domain.domain}
           </Typography>
           <Chip
@@ -96,7 +101,7 @@ export default function DnsInstructionsDialog({
 
         {/* Record 1: TXT Verification */}
         <Box className='rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-bg)] p-4'>
-          <Box className='mb-2 flex items-center justify-between'>
+          <Box className='mb-2 flex flex-wrap items-center justify-between gap-2'>
             <Typography variant='subtitle2' fontWeight={700} className='flex items-center gap-1.5'>
               <Icon icon='tabler:shield-check' className='text-sky-500' width={18} />
               Record 1: TXT Record (Ownership Verification)
@@ -110,8 +115,8 @@ export default function DnsInstructionsDialog({
               />
             )}
           </Box>
-          <Box className='grid grid-cols-1 gap-2 sm:grid-cols-3'>
-            <Box>
+          <Box className='grid grid-cols-1 gap-3 sm:grid-cols-3'>
+            <Box className='min-w-0'>
               <Typography variant='caption' color='text.secondary'>
                 Type
               </Typography>
@@ -119,12 +124,12 @@ export default function DnsInstructionsDialog({
                 TXT
               </Typography>
             </Box>
-            <Box>
+            <Box className='min-w-0'>
               <Typography variant='caption' color='text.secondary'>
                 Host / Name
               </Typography>
               <Box className='flex items-center gap-1'>
-                <Typography variant='body2' fontWeight={600} className='font-mono text-xs'>
+                <Typography variant='body2' fontWeight={600} className='break-all font-mono text-xs'>
                   {domain.txt_host}
                 </Typography>
                 <Tooltip title={copiedField === 'TXT Host' ? 'Copied!' : 'Copy'}>
@@ -140,12 +145,12 @@ export default function DnsInstructionsDialog({
                 </Tooltip>
               </Box>
             </Box>
-            <Box>
+            <Box className='min-w-0'>
               <Typography variant='caption' color='text.secondary'>
                 Value / Content
               </Typography>
               <Box className='flex items-center gap-1'>
-                <Typography variant='body2' fontWeight={600} className='font-mono text-xs' noWrap>
+                <Typography variant='body2' fontWeight={600} className='break-all font-mono text-xs'>
                   {domain.txt_value}
                 </Typography>
                 <Tooltip title={copiedField === 'TXT Value' ? 'Copied!' : 'Copy'}>
@@ -180,8 +185,8 @@ export default function DnsInstructionsDialog({
               />
             )}
           </Box>
-          <Box className='grid grid-cols-1 gap-2 sm:grid-cols-3'>
-            <Box>
+          <Box className='grid grid-cols-1 gap-3 sm:grid-cols-3'>
+            <Box className='min-w-0'>
               <Typography variant='caption' color='text.secondary'>
                 Type
               </Typography>
@@ -189,12 +194,12 @@ export default function DnsInstructionsDialog({
                 CNAME
               </Typography>
             </Box>
-            <Box>
+            <Box className='min-w-0'>
               <Typography variant='caption' color='text.secondary'>
                 Host / Name
               </Typography>
               <Box className='flex items-center gap-1'>
-                <Typography variant='body2' fontWeight={600} className='font-mono text-xs'>
+                <Typography variant='body2' fontWeight={600} className='break-all font-mono text-xs'>
                   {domain.domain}
                 </Typography>
                 <Tooltip title={copiedField === 'CNAME Host' ? 'Copied!' : 'Copy'}>
@@ -210,12 +215,12 @@ export default function DnsInstructionsDialog({
                 </Tooltip>
               </Box>
             </Box>
-            <Box>
+            <Box className='min-w-0'>
               <Typography variant='caption' color='text.secondary'>
                 Target / Points to
               </Typography>
               <Box className='flex items-center gap-1'>
-                <Typography variant='body2' fontWeight={600} className='font-mono text-xs'>
+                <Typography variant='body2' fontWeight={600} className='break-all font-mono text-xs'>
                   {domain.cname_target}
                 </Typography>
                 <Tooltip title={copiedField === 'CNAME Target' ? 'Copied!' : 'Copy'}>

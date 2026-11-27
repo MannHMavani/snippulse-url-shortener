@@ -159,7 +159,7 @@ export default function CampaignsView() {
                     {detail.top_links.map(lnk => (
                       <Box
                         key={lnk.id}
-                        className='flex items-center justify-between gap-3 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5'
+                        className='flex flex-col gap-1 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-3'
                       >
                         <Box className='min-w-0 flex-1'>
                           <Link

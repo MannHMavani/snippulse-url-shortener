@@ -157,6 +157,9 @@ export default function AdminModerationView() {
         <Tabs
           value={activeTab}
           onChange={(_, val) => setActiveTab(val)}
+          variant='scrollable'
+          scrollButtons='auto'
+          allowScrollButtonsMobile
           sx={{
             '& .MuiTab-root': {
               textTransform: 'none',
