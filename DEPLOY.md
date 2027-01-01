@@ -1,6 +1,6 @@
 # 🚀 Deploying SnipPulse for Free (Vercel + Render + Neon + Redis Cloud)
 
-This guide walks through deploying SnipPulse on a **\$0/month** stack using your `develop` branch on GitHub (`mannmavani1/snippulse-url-shortener`):
+This guide walks through deploying SnipPulse on a **\$0/month** stack using your `develop` branch on GitHub (`MannHMavani/snippulse-url-shortener`):
 
 - **Database**: [Neon](https://neon.tech) (Free Serverless PostgreSQL — zero 30-day expiry)
 - **Cache & Streams**: [Redis Cloud](https://redis.io/try-free/) (30 MB Free — no monthly command cap)
@@ -33,7 +33,7 @@ This guide walks through deploying SnipPulse on a **\$0/month** stack using your
 
 1. Sign in to [dashboard.render.com](https://dashboard.render.com) with GitHub.
 2. Click **New +** -> **Web Service** (or **Blueprint** to auto-read `render.yaml`).
-3. Connect `mannmavani1/snippulse-url-shortener` and branch **`develop`**:
+3. Connect `MannHMavani/snippulse-url-shortener` and branch **`develop`**:
    - **Root Directory**: `backend`
    - **Language / Runtime**: `Docker`
    - **Instance Type**: `Free`
@@ -45,7 +45,7 @@ This guide walks through deploying SnipPulse on a **\$0/month** stack using your
 
 ## Step 4: Deploy Frontend (Next.js 14) on Vercel
 
-1. Sign in to [vercel.com](https://vercel.com) -> **Add New Project** -> Import `mannmavani1/snippulse-url-shortener` (branch `develop`).
+1. Sign in to [vercel.com](https://vercel.com) -> **Add New Project** -> Import `MannHMavani/snippulse-url-shortener` (branch `develop`).
 2. Set **Root Directory** to `frontend`.
 3. Add **Environment Variable** *(must be set before clicking Deploy so Next.js `rewrites()` compiles it into the production build)*:
    - `BACKEND_INTERNAL_URL` = `https://snippulse-api.onrender.com` *(your Render URL, no trailing slash)*
@@ -91,4 +91,4 @@ npx wrangler login
 npx wrangler deploy
 ```
 
-You can also connect `mannmavani1/snippulse-url-shortener` directly in **Cloudflare Dashboard -> Workers & Pages -> Create -> Import a repository** with root directory `workers/keepalive`.
+You can also connect `MannHMavani/snippulse-url-shortener` directly in **Cloudflare Dashboard -> Workers & Pages -> Create -> Import a repository** with root directory `workers/keepalive`.
